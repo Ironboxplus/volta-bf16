@@ -80,49 +80,89 @@ jobs:
   compile-cuda-sm70-sm75:
     if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'compile-cuda-sm70-sm75'
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: py311-torch280-cu128
+            python: "3.11"
+            cuda: "12.8.1"
+            cuda_apt: "12-8"
+            torch_spec: "torch==2.8.0"
+            torch_index: "https://download.pytorch.org/whl/cu128"
+            expect_sm70: "1"
+            expect_sm75: "1"
+          - name: py313-torch2140-cu126
+            python: "3.13"
+            cuda: "12.8.1"
+            cuda_apt: "12-8"
+            torch_spec: "torch==2.14.0+cu126"
+            torch_index: "https://download.pytorch.org/whl/cu126"
+            expect_sm70: "1"
+            expect_sm75: "1"
+          - name: py312-torch2140-cu130
+            python: "3.12"
+            cuda: "13.0.0"
+            cuda_apt: "13-0"
+            torch_spec: "torch==2.14.0+cu130"
+            torch_index: "https://download.pytorch.org/whl/cu130"
+            expect_sm70: "0"
+            expect_sm75: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python }}
       - name: Cache pip packages
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: pip-cu128-torch280-v2-${{ runner.os }}
-      - name: Install CUDA 12.8.1 toolkit
+          key: pip-${{ matrix.name }}-v1-${{ runner.os }}
+      - name: Install CUDA ${{ matrix.cuda }} toolkit
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
-          cuda: "12.8.1"
+          cuda: ${{ matrix.cuda }}
           method: network
           sub-packages: '["nvcc", "cudart-dev", "cccl", "cuobjdump"]'
           use-github-cache: "false"
-      - name: Install cuBLAS / cuSPARSE / cuSOLVER 12.8 dev headers
-        run: sudo apt-get install -y libcublas-dev-12-8 libcusparse-dev-12-8 libcusolver-dev-12-8
-      - name: Install PyTorch cu128 & build tools
+      - name: Install cuBLAS / cuSPARSE / cuSOLVER dev headers
+        run: |
+          sudo apt-get install -y \
+            libcublas-dev-${{ matrix.cuda_apt }} \
+            libcusparse-dev-${{ matrix.cuda_apt }} \
+            libcusolver-dev-${{ matrix.cuda_apt }} || true
+      - name: Install PyTorch & build tools
         run: |
           python -m pip install --upgrade pip
-          pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.8.0
+          pip install --index-url ${{ matrix.torch_index }} "${{ matrix.torch_spec }}"
           pip install ninja setuptools wheel
-      - name: Build volta_bf16._C for sm_70 + sm_75
+      - name: Build volta_bf16._C and wheel (${{ matrix.name }})
         env:
           VOLTA_BF16_BUILD_EXT: "1"
           MAX_JOBS: "4"
         run: |
           nvcc --version
           python setup.py build_ext --inplace
-      - name: Verify sm_70 and sm_75 SASS and exported ops
+          mkdir -p dist
+          python -m pip wheel --no-build-isolation --no-deps --wheel-dir dist .
+      - name: Verify SASS targets and exported ops
         run: |
           SO=$(ls volta_bf16/_C*.so)
           echo "Inspecting $SO"
           ELFS=$(cuobjdump --list-elf "$SO")
           echo "$ELFS"
-          echo "$ELFS" | grep -q "sm_70"
-          echo "$ELFS" | grep -q "sm_75"
+          if [ "${{ matrix.expect_sm70 }}" = "1" ]; then
+            echo "$ELFS" | grep -q "sm_70"
+          fi
+          if [ "${{ matrix.expect_sm75 }}" = "1" ]; then
+            echo "$ELFS" | grep -q "sm_75"
+          fi
           python -c "import torch, volta_bf16._C as m; print('Loaded _C:', sorted(d for d in dir(m) if not d.startswith('_'))); print('Custom ops:', sorted(dir(torch.ops.volta_bf16)))"
-      - name: Upload built extension artifact (2-day retention)
+      - name: Upload built extension and wheel artifact (7-day retention)
         uses: actions/upload-artifact@v4
         with:
-          name: volta-bf16-ext-cu128-sm70-sm75
-          path: volta_bf16/_C*.so
-          retention-days: 2
+          name: volta-bf16-${{ matrix.name }}
+          path: |
+            volta_bf16/_C*.so
+            dist/*.whl
+          retention-days: 7

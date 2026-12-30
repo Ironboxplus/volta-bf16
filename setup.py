@@ -46,6 +46,19 @@ def _detect_nvcc_major() -> int | None:
     return None
 
 
+def _detect_cxx_std() -> str:
+    """PyTorch 2.10+ (including 2.14) requires C++20 for ATen headers; keep C++17 on older PyTorch."""
+    try:
+        import torch
+
+        m = re.match(r"(\d+)\.(\d+)", torch.__version__)
+        if m and (int(m.group(1)), int(m.group(2))) >= (2, 10):
+            return "-std=c++20"
+    except Exception:
+        pass
+    return "-std=c++17"
+
+
 def get_extensions():
     if not _env_true("VOLTA_BF16_BUILD_EXT"):
         return [], {}
@@ -53,6 +66,7 @@ def get_extensions():
     from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
     cuda_major = _detect_nvcc_major()
+    cxx_std = _detect_cxx_std()
     if cuda_major is not None and cuda_major >= 13:
         gencode = [
             "-gencode=arch=compute_75,code=sm_75",
@@ -65,7 +79,7 @@ def get_extensions():
             "-gencode=arch=compute_75,code=compute_75",
         ]
 
-    nvcc_flags = ["-O3", "-std=c++17", "--expt-relaxed-constexpr", "-Xptxas", "-v"] + gencode
+    nvcc_flags = ["-O3", cxx_std, "--expt-relaxed-constexpr", "-Xptxas", "-v"] + gencode
     include_dirs = ["volta_bf16/csrc"] + _nvidia_pip_dirs("include")
     library_dirs = _nvidia_pip_dirs("lib")
     extra_link_args = []
@@ -98,7 +112,7 @@ def get_extensions():
             libraries=libraries,
             extra_link_args=extra_link_args,
             extra_compile_args={
-                "cxx": ["-O3", "-std=c++17"],
+                "cxx": ["-O3", cxx_std],
                 "nvcc": nvcc_flags,
             },
         )
