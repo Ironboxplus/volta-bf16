@@ -154,31 +154,35 @@ def test_chunk_plan_caps_lm_head_scratch():
 
 
 def test_config_from_env(monkeypatch):
-    monkeypatch.setenv("VOLTA_BF16", "1")
-    monkeypatch.setenv("VOLTA_BF16_CACHE_MB", "auto")
-    monkeypatch.setenv("VOLTA_BF16_CHUNK_MB", "64")
-    monkeypatch.setenv("VOLTA_BF16_MIN_M", "4")
-    monkeypatch.setenv("VOLTA_BF16_SKINNY_MAX_M", "16")
-    monkeypatch.setenv("VOLTA_BF16_NARROW_DIM", "32")
-    monkeypatch.setenv("VOLTA_BF16_GEMM", "cublas")
-    monkeypatch.setenv("VOLTA_BF16_ATTN_CHECK", "0")
-    cfg = reload_config()
-    assert cfg.auto_enable is True
-    assert cfg.cache_mb == -1
-    assert cfg.chunk_mb == 64
-    assert cfg.min_m == 4
-    assert cfg.skinny_max_m == 16
-    assert cfg.narrow_dim == 32
-    assert cfg.gemm == "cublas"
-    assert cfg.gemm_mode_code == 1
-    assert cfg.attn_check is False
+    try:
+        monkeypatch.setenv("VOLTA_BF16", "1")
+        monkeypatch.setenv("VOLTA_BF16_CACHE_MB", "auto")
+        monkeypatch.setenv("VOLTA_BF16_CHUNK_MB", "64")
+        monkeypatch.setenv("VOLTA_BF16_MIN_M", "4")
+        monkeypatch.setenv("VOLTA_BF16_SKINNY_MAX_M", "16")
+        monkeypatch.setenv("VOLTA_BF16_NARROW_DIM", "32")
+        monkeypatch.setenv("VOLTA_BF16_GEMM", "cublas")
+        monkeypatch.setenv("VOLTA_BF16_ATTN_CHECK", "0")
+        cfg = reload_config()
+        assert cfg.auto_enable is True
+        assert cfg.cache_mb == -1
+        assert cfg.chunk_mb == 64
+        assert cfg.min_m == 4
+        assert cfg.skinny_max_m == 16
+        assert cfg.narrow_dim == 32
+        assert cfg.gemm == "cublas"
+        assert cfg.gemm_mode_code == 1
+        assert cfg.attn_check is False
 
-    monkeypatch.setenv("VOLTA_BF16_CACHE_MB", "512")
-    assert Config.from_env().cache_mb == 512
+        monkeypatch.setenv("VOLTA_BF16_CACHE_MB", "512")
+        assert Config.from_env().cache_mb == 512
 
-    monkeypatch.setenv("VOLTA_BF16_GEMM", "invalid_mode")
-    with pytest.raises(ValueError):
-        Config.from_env()
+        monkeypatch.setenv("VOLTA_BF16_GEMM", "invalid_mode")
+        with pytest.raises(ValueError):
+            Config.from_env()
+    finally:
+        monkeypatch.undo()
+        reload_config()
 
 
 def test_gencode_flags_cuda12_vs_cuda13():

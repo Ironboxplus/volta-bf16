@@ -467,8 +467,8 @@ void run_chunked_2d_gemm_and_epilogue(
   auto scratch = at::empty({m_chunk, n_chunk}, out.options().dtype(at::kFloat));
   const __half* a_base = reinterpret_cast<const __half*>(a16.data_ptr());
   const __half* b_base = reinterpret_cast<const __half*>(b16.data_ptr());
-  const int64_t lda = a_is_row_major ? a16.stride(0) : a16.stride(1);
-  const int64_t ldb = b_is_row_major ? b16.stride(0) : b16.stride(1);
+  const int64_t lda = a16.stride(0);
+  const int64_t ldb = b16.stride(0);
 
   for (int64_t m0 = 0; m0 < M; m0 += m_chunk) {
     const int64_t mc = std::min<int64_t>(m_chunk, M - m0);
@@ -600,7 +600,8 @@ void bf16_gemm_2d_impl(
     at::Tensor phys1;
     bool mat1_transposed = false;
     uint32_t ver1 = 0;
-    bool can_ephem = WeightAndRowCache::canonical_2d(mat1, key1, phys1, mat1_transposed) &&
+    bool can_ephem = !capturing &&
+                     WeightAndRowCache::canonical_2d(mat1, key1, phys1, mat1_transposed) &&
                      !mat1_transposed && get_tensor_version(mat1, ver1);
     if (!can_ephem || !g_cache.lookup_ephemeral(key1, ver1, a16, ea)) {
       std::tie(a16, ea) = quantize_rows_cuda(mat1, kTargetExp);
@@ -678,12 +679,12 @@ void bf16_gemm_2d_impl(
     a_row_major = false;
   } else {
     bool ephem_hit = false;
-    if (mat1_cacheable && !mat1_transposed) {
+    if (!capturing && mat1_cacheable && !mat1_transposed) {
       ephem_hit = g_cache.lookup_ephemeral(key1, ver1, a16, ea);
     }
     if (!ephem_hit) {
       std::tie(a16, ea) = quantize_rows_cuda(mat1, kTargetExp);
-      if (mat1_cacheable && !mat1_transposed) {
+      if (!capturing && mat1_cacheable && !mat1_transposed) {
         g_cache.store_ephemeral(key1, phys1, ver1, a16, ea, capturing);
       }
     }

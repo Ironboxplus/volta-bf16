@@ -366,11 +366,11 @@ class _ScaledSDPAFn(torch.autograd.Function):
         cfg = get_config()
 
         # Per-head dO exponent: scale dO16 = dO * 2^{ev_q + G} so max|dO16| sits near 2^{t_do}.
-        # With v_exp = 6 and D = 64: t_do = 12 - 6 - 6 = 0 -> |dO16| <= 1, |dO16 * V16| <= 64,
-        # giving 64x more dV headroom AND 64x better V outlier dynamic range vs v_exp = 0!
+        # With v_exp = 6 and D = 64: t_do = 14 - 6 - 6 = 2 -> |dO16| <= 4, |dO16 * V16| <= 16384 << 65504,
+        # giving 64x better V outlier range AND strong dO dynamic range (with retry/FP32 fallback on overflow).
         amax_do = head_amax(dout)
         e_do = head_exp_from_amax(amax_do) + ev_q  # (B, Hq)
-        t_do = 12 - math.ceil(math.log2(max(D, 1))) - v_exp
+        t_do = 14 - math.ceil(math.log2(max(D, 1))) - v_exp
         grad_mask = [need_q, need_k, need_v, bool(need_m and bias16 is not None)]
 
         dq16 = dk16 = dv16 = db16 = None

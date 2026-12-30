@@ -24,12 +24,14 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 
 @pytest.fixture(autouse=True)
 def _clean_state():
+    volta_bf16.reload_config()
     volta_bf16.disable()
     volta_bf16.clear_cache()
     volta_bf16.reset_stats()
     yield
     volta_bf16.disable()
     volta_bf16.clear_cache()
+    volta_bf16.reload_config()
 
 
 def test_cuda_kernels_bitwise_parity_with_reference():
