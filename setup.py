@@ -3,10 +3,26 @@
 from __future__ import annotations
 
 import os
+import pathlib
 import re
 import subprocess
 
 from setuptools import setup
+
+
+def _nvidia_pip_dirs(subdir: str) -> list[str]:
+    """Discover include/lib dirs from pip-installed nvidia-* CUDA wheels (cublas/cusparse/cusolver)."""
+    dirs: list[str] = []
+    try:
+        import nvidia
+
+        for root in nvidia.__path__:
+            for p in sorted(pathlib.Path(root).glob(f"*/{subdir}")):
+                if p.is_dir():
+                    dirs.append(str(p))
+    except ImportError:
+        pass
+    return dirs
 
 
 def _env_true(name: str) -> bool:
@@ -50,6 +66,25 @@ def get_extensions():
         ]
 
     nvcc_flags = ["-O3", "-std=c++17", "--expt-relaxed-constexpr", "-Xptxas", "-v"] + gencode
+    include_dirs = ["volta_bf16/csrc"] + _nvidia_pip_dirs("include")
+    library_dirs = _nvidia_pip_dirs("lib")
+    extra_link_args = []
+    cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+    sys_cublas = any(
+        (pathlib.Path(cuda_home) / sub / "libcublas.so").exists()
+        for sub in ("lib64", "lib", "targets/x86_64-linux/lib")
+    )
+    has_unversioned_cublas = sys_cublas or any(
+        (pathlib.Path(d) / "libcublas.so").exists() for d in library_dirs
+    )
+    libraries = ["cublas"]
+    if not has_unversioned_cublas:
+        for d in library_dirs:
+            cands = sorted(pathlib.Path(d).glob("libcublas.so.*"))
+            if cands:
+                extra_link_args.extend([str(cands[-1]), f"-Wl,-rpath,{d}"])
+                libraries = []
+                break
     ext_modules = [
         CUDAExtension(
             name="volta_bf16._C",
@@ -58,8 +93,10 @@ def get_extensions():
                 "volta_bf16/csrc/volta_bf16_kernels.cu",
                 "volta_bf16/csrc/gemm_sm75.cu",
             ],
-            include_dirs=["volta_bf16/csrc"],
-            libraries=["cublas"],
+            include_dirs=include_dirs,
+            library_dirs=library_dirs,
+            libraries=libraries,
+            extra_link_args=extra_link_args,
             extra_compile_args={
                 "cxx": ["-O3", "-std=c++17"],
                 "nvcc": nvcc_flags,

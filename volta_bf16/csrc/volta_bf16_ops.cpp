@@ -150,12 +150,6 @@ struct WeightCacheEntry {
   size_t bytes{0};
 };
 
-struct SeenMeta {
-  c10::weak_intrusive_ptr<c10::StorageImpl> storage_weak;
-  uint32_t version{0};
-  uint32_t hits{0};
-};
-
 struct EphemeralEntry {
   CacheKey key;
   c10::weak_intrusive_ptr<c10::StorageImpl> storage_weak;
@@ -263,7 +257,8 @@ class WeightAndRowCache {
       return;  // Static admission: once budget is full, keep admitted hot weights without thrashing.
     }
 
-    weight_map_[key] = {make_weak_storage(phys_view), cur_ver, w16, ew, entry_bytes};
+    weight_map_.insert_or_assign(
+        key, WeightCacheEntry{make_weak_storage(phys_view), cur_ver, w16, ew, entry_bytes});
     used_bytes_[key.device] += entry_bytes;
   }
 
@@ -322,7 +317,6 @@ class WeightAndRowCache {
   void clear() {
     std::lock_guard<std::mutex> lock(mu_);
     weight_map_.clear();
-    seen_map_.clear();
     used_bytes_.clear();
     auto_budget_bytes_.clear();
     ephemeral_.clear();
@@ -361,16 +355,6 @@ class WeightAndRowCache {
     (void)device;
   }
 
-  void prune_seen_locked() {
-    for (auto it = seen_map_.begin(); it != seen_map_.end();) {
-      if (it->second.storage_weak.expired()) {
-        it = seen_map_.erase(it);
-      } else {
-        ++it;
-      }
-    }
-  }
-
   size_t get_budget_bytes_locked(int8_t device, int64_t cfg_mb) {
     if (cfg_mb > 0) {
       return static_cast<size_t>(cfg_mb) * 1024ULL * 1024ULL;
@@ -393,7 +377,6 @@ class WeightAndRowCache {
 
   std::mutex mu_;
   std::unordered_map<CacheKey, WeightCacheEntry, CacheKeyHash> weight_map_;
-  std::unordered_map<CacheKey, SeenMeta, CacheKeyHash> seen_map_;
   std::unordered_map<int8_t, size_t> used_bytes_;
   std::unordered_map<int8_t, size_t> auto_budget_bytes_;
   std::deque<EphemeralEntry> ephemeral_;

@@ -72,8 +72,38 @@ def gencode_flags(cuda_major: int | None = None) -> list[str]:
     ]
 
 
+def _nvidia_pip_dirs(subdir: str) -> list[str]:
+    dirs: list[str] = []
+    try:
+        import nvidia
+
+        for root in nvidia.__path__:
+            for p in sorted(pathlib.Path(root).glob(f"*/{subdir}")):
+                if p.is_dir():
+                    dirs.append(str(p))
+    except ImportError:
+        pass
+    return dirs
+
+
 def _extra_ldflags() -> list[str]:
-    flags = ["-lcublas"]
+    flags: list[str] = []
+    nv_libs = _nvidia_pip_dirs("lib")
+    for d in nv_libs:
+        flags.append(f"-L{d}")
+    has_unversioned_cublas = any((pathlib.Path(d) / "libcublas.so").exists() for d in nv_libs)
+    if has_unversioned_cublas:
+        flags.append("-lcublas")
+    else:
+        linked = False
+        for d in nv_libs:
+            cands = sorted(pathlib.Path(d).glob("libcublas.so.*"))
+            if cands:
+                flags.extend([str(cands[-1]), f"-Wl,-rpath,{d}"])
+                linked = True
+                break
+        if not linked:
+            flags.append("-lcublas")
     home = os.environ.get("CUDA_HOME")
     if not home:
         return flags
@@ -130,7 +160,7 @@ def ext():
         _ext_mod = load(
             name=f"volta_bf16_c_{tag}",
             sources=[str(p) for p in sources],
-            extra_include_paths=[str(_CSRC)],
+            extra_include_paths=[str(_CSRC)] + _nvidia_pip_dirs("include"),
             extra_cflags=["-O3", "-std=c++17"],
             extra_cuda_cflags=nvcc_flags,
             extra_ldflags=_extra_ldflags(),
