@@ -132,6 +132,7 @@ jobs:
             libcublas-dev-${{ matrix.cuda_apt }} \
             libcusparse-dev-${{ matrix.cuda_apt }} \
             libcusolver-dev-${{ matrix.cuda_apt }} || true
+          command -v nvdisasm
       - name: Step A — Standalone PyTorch-free core compile & SASS audit (${{ matrix.name }})
         run: |
           set -eo pipefail
@@ -151,6 +152,7 @@ jobs:
           python tools/sass_audit.py \
             --ptxas-log /tmp/core_build.log \
             --binary /tmp/volta_bf16_core_kernels.o \
+            --min-kernels 20 \
             $REQ_ARCH
       - name: Install PyTorch & build tools
         run: |
@@ -178,6 +180,7 @@ jobs:
           python tools/sass_audit.py \
             --ptxas-log /tmp/ext_build.log \
             --binary "$SO" \
+            --min-kernels 20 \
             $REQ_ARCH
           python -c "import torch, volta_bf16._C as m; print('Loaded _C:', sorted(d for d in dir(m) if not d.startswith('_'))); print('Custom ops:', sorted(dir(torch.ops.volta_bf16)))"
       - name: Upload built extension and wheel artifact (7-day retention)

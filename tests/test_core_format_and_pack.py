@@ -128,6 +128,52 @@ arch = sm_70
     assert sass_bad.stl_count == 1
     assert sass_bad.ldl_count == 1
 
+    # Predicated @PT / @!PT / @UPT / @!UPT spill instructions must be caught
+    pred_sass = """
+Fatbin elf code:
+================
+arch = sm_75
+\tcode for sm_75
+\t\tFunction : _ZN10volta_bf164core12pred_spillsEv
+        /*0000*/              @PT  STL [R1], R4 ;
+        /*0010*/             @!PT  LDL.128 R4, [R1+0x10] ;
+        /*0020*/             @UPT  STL.E [R2], R8 ;
+        /*0030*/            @!UPT  LDL.64 R6, [R1] ;
+        /*0040*/                   EXIT ;
+"""
+    sass_pred = sa.audit_sass_text(pred_sass, require_archs=["sm_75"])
+    assert not sass_pred.ok
+    assert sass_pred.stl_count == 2
+    assert sass_pred.ldl_count == 2
+
+    # ptxas line with lmem before smem must still detect SMEM > 48 KiB
+    lmem_smem_ptxas = """
+ptxas info    : Compiling entry function '_ZN10volta_bf164core9lmem_smemEv' for 'sm_70'
+ptxas info    : Function properties for _ZN10volta_bf164core9lmem_smemEv
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, 16 bytes lmem, 65536 bytes smem, 416 bytes cmem[0]
+"""
+    res_lmem = sa.audit_ptxas_log_text(lmem_smem_ptxas, max_smem_bytes=48 * 1024)
+    assert not res_lmem.ok
+    assert res_lmem.max_smem_bytes == 65536
+    assert any("smem" in e.lower() for e in res_lmem.errors)
+
+    # Missing required arch must fail in BOTH ptxas and SASS audits
+    res_missing_ptxas_arch = sa.audit_ptxas_log_text(
+        good_ptxas, max_smem_bytes=48 * 1024, require_archs=["sm_70", "sm_75", "sm_80"]
+    )
+    assert not res_missing_ptxas_arch.ok
+    assert any("sm_80" in e for e in res_missing_ptxas_arch.errors)
+
+    res_missing_sass_arch = sa.audit_sass_text(clean_sass, require_archs=["sm_70", "sm_75"])
+    assert not res_missing_sass_arch.ok
+    assert any("sm_75" in e for e in res_missing_sass_arch.errors)
+
+    # Zero SASS functions must fail
+    res_zero_funcs = sa.audit_sass_text("arch = sm_70\n", require_archs=["sm_70"])
+    assert not res_zero_funcs.ok
+    assert res_zero_funcs.functions_seen == 0
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_pack_tensor_audit_lossless_and_extreme_ranges():
@@ -473,3 +519,190 @@ def test_meta_fake_tensors_for_new_ops():
     eam = torch.empty((16,), device="meta", dtype=torch.int16)
     out_m = torch.ops.volta_bf16.epilogue_ldexp(cm, eam, None, None, 1.0, 0.0, -5)
     assert out_m.shape == (16, 32) and out_m.dtype == torch.bfloat16
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_pack_neg_zero_all_nan_all_inf_and_subnormal_2pow_minus17_vs_minus18():
+    volta_bf16._ext.ext()
+
+    # 1. Signed -0.0 (0x8000) preservation with loss_count == 0
+    neg_zero_u16 = torch.tensor([0x8000, 0x0000, 0x3F80, 0xBF80] * 16, device="cuda", dtype=torch.uint16)
+    x_nz = neg_zero_u16.view(torch.bfloat16).view(8, 8)
+    for pack_fn in (volta_bf16.pack_tensor_audit, volta_bf16.pack_rows_audit):
+        y16, exp_i16, loss = pack_fn(x_nz, 15)
+        assert int(loss.item()) == 0
+        # -0.0 in BF16 (0x8000) must map to -0.0 in FP16 (0x8000)
+        assert torch.equal(y16.view(torch.uint16)[:, 0], torch.full((8,), 0x8000, device="cuda", dtype=torch.uint16))
+        shift = exp_i16.to(torch.int32) if exp_i16.numel() == 1 else exp_i16.to(torch.int32)[:, None]
+        recon = torch.ldexp(y16.double(), shift).float().bfloat16()
+        assert torch.equal(recon.view(torch.uint16), x_nz.view(torch.uint16))
+
+    # 2. All-NaN and all-Inf tensors: exp == 0, loss_count == numel
+    x_all_nan = torch.full((8, 8), float("nan"), device="cuda", dtype=torch.bfloat16)
+    x_all_inf = torch.full((8, 8), float("inf"), device="cuda", dtype=torch.bfloat16)
+    x_all_inf[4:, :] = float("-inf")
+    for bad in (x_all_nan, x_all_inf):
+        _, e_t, l_t = volta_bf16.pack_tensor_audit(bad, 15)
+        assert int(e_t.item()) == 0 and int(l_t.item()) == bad.numel()
+        _, e_r, l_r = volta_bf16.pack_rows_audit(bad, 15)
+        assert (e_r == 0).all() and int(l_r.item()) == bad.numel()
+
+    # 3. Exact subnormal-precision boundary with max = 2^14 (shift = 0):
+    #    - [2^-17, 2^-16): all 128 BF16 mantissas are exact multiples of 2^-24 (FP16 min subnormal) -> loss == 0
+    #    - [2^-18, 2^-17): 64 even mantissas lossless, 64 odd mantissas lose 1 bit -> loss == 64
+    max_u16 = torch.tensor([((127 + 14) << 7)], device="cuda", dtype=torch.uint16)  # exact 2^14 = 16384.0
+    m = torch.arange(128, device="cuda", dtype=torch.int32)
+    vals_m17 = (((127 - 17) << 7) | m).to(torch.uint16).view(torch.bfloat16)
+    vals_m18 = (((127 - 18) << 7) | m).to(torch.uint16).view(torch.bfloat16)
+    row_m17 = torch.cat([max_u16.view(torch.bfloat16), vals_m17]).view(1, 129)
+    row_m18 = torch.cat([max_u16.view(torch.bfloat16), vals_m18]).view(1, 129)
+
+    for pack_fn in (volta_bf16.pack_tensor_audit, volta_bf16.pack_rows_audit):
+        _, e17, l17 = pack_fn(row_m17, 15)
+        assert int(e17.item()) == 0 and int(l17.item()) == 0
+        _, e18, l18 = pack_fn(row_m18, 15)
+        assert int(e18.item()) == 0 and int(l18.item()) == 64
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_pack_rows_inplace_unaligned_and_padded_stride_zero_clobber():
+    volta_bf16._ext.ext()
+    torch.manual_seed(50)
+
+    # 1. K % 8 == 0 but unaligned base pointer (x[:, 1:65]) + padded stride(0) == 80 > K == 64
+    full = torch.randn((16, 80), device="cuda", dtype=torch.bfloat16)
+    full[:, 0] = 42.0
+    full[:, 65:] = -77.5
+    sub = full[:, 1:65]
+    assert sub.shape == (16, 64) and sub.stride() == (80, 1) and (sub.data_ptr() % 16 != 0)
+    y_oop, e_oop, l_oop = volta_bf16.pack_rows_audit(sub, 15)
+    e_ip, l_ip = volta_bf16.pack_rows_inplace_audit(sub, 15)
+    assert torch.equal(e_ip, e_oop)
+    assert torch.equal(l_ip, l_oop)
+    assert torch.equal(sub.view(torch.uint16), y_oop.view(torch.uint16))
+    assert (full[:, 0] == 42.0).all()
+    assert (full[:, 65:] == -77.5).all()
+
+    # 2. 16B-aligned vectorized path with padded stride(0) == 72 > K == 64
+    full2 = torch.randn((16, 72), device="cuda", dtype=torch.bfloat16)
+    full2[:, 64:] = 19.25
+    sub2 = full2[:, :64]
+    assert sub2.shape == (16, 64) and sub2.stride() == (72, 1) and (sub2.data_ptr() % 16 == 0)
+    y_oop2, e_oop2, l_oop2 = volta_bf16.pack_rows_audit(sub2, 15)
+    e_ip2, l_ip2 = volta_bf16.pack_rows_inplace_audit(sub2, 15)
+    assert torch.equal(e_ip2, e_oop2)
+    assert torch.equal(l_ip2, l_oop2)
+    assert torch.equal(sub2.view(torch.uint16), y_oop2.view(torch.uint16))
+    assert (full2[:, 64:] == 19.25).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_pack_inplace_version_bump_reuse_nosync_graph_and_validation():
+    volta_bf16._ext.ext()
+    torch.manual_seed(60)
+
+    # 1. Version bump on in-place pack + inference_mode compatibility
+    buf_t = torch.randn((32, 64), device="cuda", dtype=torch.bfloat16)
+    ver_t0 = buf_t._version
+    volta_bf16.pack_tensor_inplace_audit(buf_t, 15)
+    assert buf_t._version == ver_t0 + 1
+
+    buf_r = torch.randn((32, 64), device="cuda", dtype=torch.bfloat16)
+    ver_r0 = buf_r._version
+    volta_bf16.pack_rows_inplace_audit(buf_r, 15)
+    assert buf_r._version == ver_r0 + 1
+
+    with torch.inference_mode():
+        buf_inf = torch.randn((16, 64), device="cuda", dtype=torch.bfloat16)
+        _, l_inf = volta_bf16.pack_tensor_inplace_audit(buf_inf, 15)
+        assert int(l_inf.item()) == 0
+
+    # 2. Repeated reuse across lossy -> lossless inputs has zero stale state
+    lossy = torch.full((8, 64), 1e20, device="cuda", dtype=torch.bfloat16)
+    lossy[:, 0] = 1.0
+    clean = torch.randn((8, 64), device="cuda", dtype=torch.bfloat16)
+    _, _, l1 = volta_bf16.pack_tensor_audit(lossy, 15)
+    _, _, l2 = volta_bf16.pack_tensor_audit(clean, 15)
+    assert int(l1.item()) == 8 and int(l2.item()) == 0
+    _, _, lr1 = volta_bf16.pack_rows_audit(lossy, 15)
+    _, _, lr2 = volta_bf16.pack_rows_audit(clean, 15)
+    assert int(lr1.item()) == 8 and int(lr2.item()) == 0
+
+    # 3. Zero host sync & CUDA Graph capture/replay for pack ops + top-level wrappers
+    static_x = torch.randn((32, 128), device="cuda", dtype=torch.bfloat16)
+    static_ip = static_x.clone()
+    _ = volta_bf16.pack_tensor_audit(static_x, 15)
+    _ = volta_bf16.pack_rows_audit(static_x, 15)
+    torch.cuda.synchronize()
+
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        y_ns, e_ns, l_ns = volta_bf16.pack_tensor_audit(static_x, 15)
+        _ = volta_bf16.pack_rows_audit(static_x, 15)
+        _ = volta_bf16.pack_tensor_inplace_audit(static_ip, 15)
+        _ = volta_bf16.unpack_fp16_embedding(y_ns, e_ns, torch.arange(4, device="cuda", dtype=torch.int32))
+        c_ns = torch.randn((32, 64), device="cuda", dtype=torch.float32)
+        ea_ns = torch.zeros((32,), device="cuda", dtype=torch.int16)
+        _ = volta_bf16.epilogue_ldexp(c_ns, ea_ns, None, None, 1.0, 0.0, -3)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    torch.cuda.synchronize()
+    assert int(l_ns.item()) == 0
+
+    # CUDA Graph capture/replay for pack_tensor_audit & pack_rows_inplace_audit
+    g_src = torch.randn((16, 64), device="cuda", dtype=torch.bfloat16)
+    g_ip = g_src.clone()
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            _ = volta_bf16.pack_tensor_audit(g_src, 15)
+            _ = volta_bf16.pack_rows_inplace_audit(g_ip, 15)
+    torch.cuda.current_stream().wait_stream(s)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        gy, ge, gl = volta_bf16.pack_tensor_audit(g_src, 15)
+        ge_ip, gl_ip = volta_bf16.pack_rows_inplace_audit(g_ip, 15)
+
+    fresh = torch.randn((16, 64), device="cuda", dtype=torch.bfloat16) * 100.0
+    g_src.copy_(fresh)
+    g_ip.copy_(fresh)
+    g.replay()
+    torch.cuda.synchronize()
+    ry, re_ref, rl = volta_bf16.pack_tensor_audit(fresh, 15)
+    ry_r, re_r, rl_r = volta_bf16.pack_rows_audit(fresh, 15)
+    assert torch.equal(gy.view(torch.uint16), ry.view(torch.uint16))
+    assert torch.equal(ge, re_ref) and torch.equal(gl, rl)
+    assert torch.equal(g_ip.view(torch.uint16), ry_r.view(torch.uint16))
+    assert torch.equal(ge_ip, re_r) and torch.equal(gl_ip, rl_r)
+
+    # 4. Input validation rejections
+    req_grad = torch.randn((8, 16), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with pytest.raises(RuntimeError, match="requires_grad"):
+        volta_bf16.pack_tensor_inplace_audit(req_grad, 15)
+    with pytest.raises(RuntimeError, match="requires_grad"):
+        volta_bf16.pack_rows_inplace_audit(req_grad, 15)
+
+    c = torch.randn((8, 16), device="cuda", dtype=torch.float32)
+    ea = torch.zeros((8,), device="cuda", dtype=torch.int16)
+    eb = torch.zeros((16,), device="cuda", dtype=torch.int16)
+    with pytest.raises(RuntimeError, match="mutually exclusive"):
+        volta_bf16.epilogue_ldexp(c, ea, eb, None, 1.0, 0.0, 3)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        volta_bf16.ops.epilogue_ldexp_ref(c.cpu(), ea.cpu(), eb.cpu(), None, 1.0, 0.0, 3)
+
+    with pytest.raises(RuntimeError, match="target_exp"):
+        volta_bf16.pack_tensor_audit(clean, 1001)
+    with pytest.raises(RuntimeError, match="target_exp"):
+        volta_bf16.pack_rows_audit(clean, -1001)
+
+    w16_ok = torch.zeros((16, 32), device="cuda", dtype=torch.float16)
+    exp_cpu = torch.zeros((1,), device="cpu", dtype=torch.int16)
+    idx_cuda = torch.zeros((4,), device="cuda", dtype=torch.int32)
+    idx_cpu = torch.zeros((4,), device="cpu", dtype=torch.int32)
+    exp_cuda = torch.zeros((1,), device="cuda", dtype=torch.int16)
+    with pytest.raises(RuntimeError):
+        volta_bf16.unpack_fp16_embedding(w16_ok, exp_cpu, idx_cuda)
+    with pytest.raises(RuntimeError):
+        volta_bf16.unpack_fp16_embedding(w16_ok, exp_cuda, idx_cpu)

@@ -1,6 +1,8 @@
 """PTXAS & cuobjdump SASS register-spill and static-SMEM auditor for sm_70 / sm_75 binaries.
 
 Adapted from JohnnyHBomb/carbons-kernels@f4f3276 (`carbons_kernels/common/sass_audit.py`, MIT License).
+Copyright (c) 2026 John Ho & Carbon's Kernels Contributors.
+
 Enforces two independent gates:
   1. `ptxas -v` build log: every entry kernel has 0 spill stores, 0 spill loads, and static SMEM <= 48 KiB.
   2. `cuobjdump -sass` binary audit: zero `STL` / `LDL` register-spill opcodes across required ELF arches.
@@ -25,17 +27,14 @@ _PTXAS_ENTRY_RE = re.compile(
 _PTXAS_SPILL_RE = re.compile(
     r"(\d+)\s+bytes\s+stack\s+frame,\s*(\d+)\s+bytes\s+spill\s+stores,\s*(\d+)\s+bytes\s+spill\s+loads"
 )
-_PTXAS_USED_RE = re.compile(
-    r"ptxas info\s*:\s*Used\s+(\d+)\s+registers(?:,\s*used\s+\d+\s+barriers)?"
-    r"(?:,\s*(\d+)\s+bytes\s+smem)?"
-)
-_PTXAS_SMEM_ANY_RE = re.compile(r"(\d+)\s+bytes\s+smem")
+_PTXAS_USED_RE = re.compile(r"ptxas info\s*:\s*Used\s+(\d+)\s+registers\b")
+_PTXAS_SMEM_ANY_RE = re.compile(r"(\d+)\s+bytes\s+smem\b")
 
 _SASS_ARCH_RE = re.compile(r"(?:arch\s*=\s*|code\s+for\s+)(sm_\d+[a-z]?)")
 _SASS_FUNC_RE = re.compile(r"^\s*Function\s*:\s*(\S+)")
-# Matches actual SASS instruction lines (`/*00a0*/ [@!UP0] OPCODE ...`), never comments or symbol names.
+# Matches actual SASS instruction lines (`/*00a0*/ [@!UP0|@PT|@UPT] OPCODE ...`), never comments or symbol names.
 _SASS_INST_RE = re.compile(
-    r"^\s*/\*[0-9a-fA-F]+\*/\s+(?:\{\s*)?(?:@!?U?P\d+\s+)?([A-Z][A-Z0-9_.]+)\b"
+    r"^\s*/\*[0-9a-fA-F]+\*/\s+(?:\{\s*)?(?:@!?U?P(?:\d+|T)\s+)?([A-Z][A-Z0-9_.]+)\b"
 )
 
 
@@ -53,6 +52,7 @@ class PtxasKernelStats:
 @dataclass
 class PtxasAuditResult:
     kernels: list[PtxasKernelStats] = field(default_factory=list)
+    archs_seen: list[str] = field(default_factory=list)
     max_smem_bytes: int = 0
     total_spill_stores: int = 0
     total_spill_loads: int = 0
@@ -65,6 +65,7 @@ class PtxasAuditResult:
     def format_report(self) -> str:
         lines = [
             f"ptxas_kernels: {len(self.kernels)}",
+            f"ptxas_archs_seen: {', '.join(self.archs_seen) if self.archs_seen else 'none'}",
             f"ptxas_total_spill_stores: {self.total_spill_stores}",
             f"ptxas_total_spill_loads: {self.total_spill_loads}",
             f"ptxas_max_smem_bytes: {self.max_smem_bytes}",
@@ -140,15 +141,22 @@ def audit_ptxas_log_text(
     log_text: str,
     max_smem_bytes: int = DEFAULT_MAX_SMEM_BYTES,
     min_kernels: int = 1,
+    require_archs: list[str] | None = None,
 ) -> PtxasAuditResult:
     result = PtxasAuditResult()
     current: PtxasKernelStats | None = None
+    archs_ordered: list[str] = []
+    archs_set: set[str] = set()
 
     for line in log_text.splitlines():
         m_entry = _PTXAS_ENTRY_RE.search(line)
         if m_entry:
-            current = PtxasKernelStats(name=m_entry.group(1), arch=m_entry.group(2))
+            arch = m_entry.group(2)
+            current = PtxasKernelStats(name=m_entry.group(1), arch=arch)
             result.kernels.append(current)
+            if arch not in archs_set:
+                archs_set.add(arch)
+                archs_ordered.append(arch)
             continue
 
         m_spill = _PTXAS_SPILL_RE.search(line)
@@ -172,7 +180,8 @@ def audit_ptxas_log_text(
         m_used = _PTXAS_USED_RE.search(line)
         if m_used:
             regs = int(m_used.group(1))
-            smem = int(m_used.group(2)) if m_used.group(2) is not None else 0
+            m_smem = _PTXAS_SMEM_ANY_RE.search(line)
+            smem = int(m_smem.group(1)) if m_smem is not None else 0
             if current is not None:
                 current.registers = max(current.registers, regs)
                 current.smem_bytes = max(current.smem_bytes, smem)
@@ -187,6 +196,8 @@ def audit_ptxas_log_text(
         m_smem_any = _PTXAS_SMEM_ANY_RE.search(line)
         if m_smem_any and "ptxas info" in line:
             smem = int(m_smem_any.group(1))
+            if current is not None:
+                current.smem_bytes = max(current.smem_bytes, smem)
             result.max_smem_bytes = max(result.max_smem_bytes, smem)
             if smem > max_smem_bytes:
                 klabel = f"{current.name} ({current.arch})" if current else "<unknown>"
@@ -194,11 +205,18 @@ def audit_ptxas_log_text(
                     f"Static SMEM exceeded in {klabel}: {smem} bytes > limit {max_smem_bytes} bytes"
                 )
 
+    result.archs_seen = archs_ordered
     if len(result.kernels) < min_kernels:
         result.errors.append(
             f"Expected at least {min_kernels} ptxas entry kernels, found {len(result.kernels)} "
             "(ensure -Xptxas -v output is captured)"
         )
+    if require_archs:
+        for req in require_archs:
+            if req not in archs_set:
+                result.errors.append(
+                    f"Required ptxas architecture {req!r} not found in build log (seen: {archs_ordered})"
+                )
     return result
 
 
@@ -206,11 +224,13 @@ def audit_ptxas_log(
     log_path: Path,
     max_smem_bytes: int = DEFAULT_MAX_SMEM_BYTES,
     min_kernels: int = 1,
+    require_archs: list[str] | None = None,
 ) -> PtxasAuditResult:
     return audit_ptxas_log_text(
         log_path.read_text(encoding="utf-8", errors="replace"),
         max_smem_bytes=max_smem_bytes,
         min_kernels=min_kernels,
+        require_archs=require_archs,
     )
 
 
@@ -323,7 +343,12 @@ def main(argv: list[str] | None = None) -> int:
 
     failed = False
     if args.ptxas_log is not None:
-        ptxas_res = audit_ptxas_log(args.ptxas_log, max_smem_bytes=args.max_smem, min_kernels=args.min_kernels)
+        ptxas_res = audit_ptxas_log(
+            args.ptxas_log,
+            max_smem_bytes=args.max_smem,
+            min_kernels=args.min_kernels,
+            require_archs=args.require_arch,
+        )
         print(ptxas_res.format_report(), end="")
         if not ptxas_res.ok:
             failed = True

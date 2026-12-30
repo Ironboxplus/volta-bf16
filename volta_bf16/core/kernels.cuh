@@ -96,8 +96,9 @@ cudaError_t pack_tensor_bf16_to_fp16_audit(
     int target_exp,
     cudaStream_t stream);
 
-// Supports in-place when sx1 == 1 and sx0 == sy0:
+// Supports in-place when sx1 == 1, sx0 == sy0, and (R <= 1 || sx0 >= K):
 //   y == reinterpret_cast<__half*>(const_cast<__nv_bfloat16*>(x)).
+// Returns cudaErrorInvalidValue if in-place preconditions are violated.
 cudaError_t pack_rows_bf16_to_fp16_audit(
     const __nv_bfloat16* x,
     __half* y,

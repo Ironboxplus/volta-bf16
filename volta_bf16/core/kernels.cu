@@ -1527,6 +1527,9 @@ cudaError_t row_exp_only(
   if (K <= 0) {
     return cudaMemsetAsync(e_inv_out, 0, static_cast<size_t>(M) * sizeof(int16_t), stream);
   }
+  if ((K & 7) != 0 || (ld & 7) != 0 || !is_aligned16(x)) {
+    return cudaErrorInvalidValue;
+  }
   constexpr int warps = 4;
   row_exp_only_vec_kernel<<<static_cast<unsigned>((M + warps - 1) / warps), warps * 32, 0, stream>>>(
       x, e_inv_out, M, K, ld, target_exp);
@@ -1580,6 +1583,11 @@ cudaError_t pack_rows_bf16_to_fp16_audit(
     int64_t sy0,
     int target_exp,
     cudaStream_t stream) {
+  const bool is_inplace = (x != nullptr) &&
+      (reinterpret_cast<const void*>(x) == reinterpret_cast<const void*>(y));
+  if (R > 0 && K > 0 && is_inplace && ((R > 1 && sx0 < K) || sx1 != 1 || sx0 != sy0)) {
+    return cudaErrorInvalidValue;
+  }
   cudaError_t err = cudaMemsetAsync(loss_count_out, 0, sizeof(uint64_t), stream);
   if (err != cudaSuccess) return err;
   if (R <= 0) return cudaSuccess;
@@ -1731,7 +1739,10 @@ cudaError_t bf16_skinny_gemm(
     float beta,
     cudaStream_t stream) {
   if (M <= 0 || N <= 0 || K <= 0) return cudaSuccess;
-  if (M > 32 || (K & 7) != 0) return cudaErrorInvalidValue;
+  if (M > 32 || (K & 7) != 0 || (lda & 7) != 0 || (ldw & 7) != 0 ||
+      !is_aligned16(a) || !is_aligned16(w_nk)) {
+    return cudaErrorInvalidValue;
+  }
   constexpr int warps = 4;
   const unsigned grid = static_cast<unsigned>((N + warps - 1) / warps);
   if (M <= 4) {

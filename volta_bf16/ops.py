@@ -21,8 +21,14 @@ def _safe_ldexp(x: torch.Tensor, shift: torch.Tensor | int) -> torch.Tensor:
     return torch.ldexp(x.double(), shift).float()
 
 
+def _check_target_exp(target_exp: int) -> None:
+    if abs(int(target_exp)) > 1000:
+        raise ValueError(f"target_exp must satisfy |target_exp| <= 1000, got {target_exp}")
+
+
 def quantize_rows_ref(x: torch.Tensor, target_exp: int = TARGET_EXP) -> tuple[torch.Tensor, torch.Tensor]:
     """Pure-PyTorch reference: 2D BF16 -> (FP16, int16 e_inv) using finite-only amax & ldexp."""
+    _check_target_exp(target_exp)
     xf = x.float()
     finite_mask = torch.isfinite(xf)
     finite_abs = torch.where(finite_mask, xf.abs(), torch.zeros_like(xf))
@@ -39,6 +45,7 @@ def quantize_rows_folded_ref(
     x: torch.Tensor, col_exp: torch.Tensor, target_exp: int = TARGET_EXP
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pure-PyTorch reference for contraction-axis exponent folding without FP32 overflow."""
+    _check_target_exp(target_exp)
     xf = x.float()
     ce = col_exp.to(torch.int32)[None, :]
     ax = xf.abs()
@@ -75,6 +82,8 @@ def epilogue_ldexp_ref(
     eb_scalar: int = 0,
 ) -> torch.Tensor:
     """Pure-PyTorch reference: ldexp(c_fp32, ea + eb) * alpha + beta * bias -> single RN to BF16."""
+    if eb is not None and eb_scalar != 0:
+        raise ValueError("epilogue_ldexp: eb and non-zero eb_scalar are mutually exclusive")
     exp_sum = ea.to(torch.int32)[:, None]
     if eb is not None:
         exp_sum = exp_sum + eb.to(torch.int32)[None, :]

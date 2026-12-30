@@ -7,7 +7,12 @@
 //   - Bitwise round-trip BF16->FP16 lossless packing audit predicate
 //   - Warp & block reductions (f32, i32, u64)
 //   - MIT-attributed pure sm_70/sm_75-compatible SWAR PRMT unpackers & UE8M0 helpers
-//     adapted from JohnnyHBomb/carbons-kernels@f4f3276 (MIT License).
+//     adapted from JohnnyHBomb/carbons-kernels@f4f3276 (MIT License):
+//     Copyright (c) 2026 John Ho & Carbon's Kernels Contributors.
+
+#if defined(__CUDA_ARCH__) && defined(__FAST_MATH__)
+#error "volta_bf16/core/format.cuh must NOT be compiled with --use_fast_math / --ftz=true (flushes BF16 subnormals)"
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -82,7 +87,9 @@ __host__ __device__ __forceinline__ int compute_scale_exp(
 
 // ---------------------------------------------------------------------------
 // MIT-attributed OCP MX v1.0 UE8M0 & E4M3FN host/device scalar helpers
-// Adapted from JohnnyHBomb/carbons-kernels@f4f3276 (MIT License)
+// Adapted from JohnnyHBomb/carbons-kernels@f4f3276 (MIT License):
+//   Copyright (c) 2026 John Ho & Carbon's Kernels Contributors
+//   - carbons_kernels/mxfp4_tc/csrc/sm75_mxfp4_tc.cu:41-87
 // ---------------------------------------------------------------------------
 
 __host__ __device__ __forceinline__ float e8m0_to_f32(uint8_t raw) {
@@ -207,6 +214,7 @@ __device__ __forceinline__ uint64_t warp_sum_u64(uint64_t v) {
   return static_cast<uint64_t>(u);
 }
 
+// Precondition: blockDim.x must be a multiple of 32 and <= 1024; smem must hold >= 32 elements.
 __device__ __forceinline__ float block_max_f32(float v, float* smem) {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -223,6 +231,7 @@ __device__ __forceinline__ float block_max_f32(float v, float* smem) {
   return smem[0];
 }
 
+// Precondition: blockDim.x must be a multiple of 32 and <= 1024; smem must hold >= 32 elements.
 __device__ __forceinline__ int block_max_i32(int v, int* smem) {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -239,6 +248,7 @@ __device__ __forceinline__ int block_max_i32(int v, int* smem) {
   return smem[0];
 }
 
+// Precondition: blockDim.x must be a multiple of 32 and <= 1024; smem must hold >= 32 elements.
 __device__ __forceinline__ uint64_t block_sum_u64(uint64_t v, uint64_t* smem) {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -258,8 +268,9 @@ __device__ __forceinline__ uint64_t block_sum_u64(uint64_t v, uint64_t* smem) {
 // ---------------------------------------------------------------------------
 // MIT-attributed pure sm_70/sm_75-compatible SWAR PRMT register unpackers
 // Adapted from JohnnyHBomb/carbons-kernels@f4f3276 (MIT License):
-//   - carbons_kernels/fp8_tc/csrc/sm75_fp8_tc.cu:75-115
-//   - carbons_kernels/mxfp4_tc/csrc/sm75_mxfp4_tc.cu:175-205
+//   Copyright (c) 2026 John Ho & Carbon's Kernels Contributors
+//   - carbons_kernels/fp8_tc/csrc/sm75_fp8_tc.cu:79-119
+//   - carbons_kernels/mxfp4_tc/csrc/sm75_mxfp4_tc.cu:41-87, 176-193
 // Uses only PRMT + integer bitwise ops + FP162 HMUL2 (no Turing-only instructions).
 // ---------------------------------------------------------------------------
 

@@ -50,6 +50,11 @@ inline void check_cublas(cublasStatus_t st, const char* op_name) {
               "volta_bf16::", op_name, " cuBLAS failed with status ", static_cast<int>(st));
 }
 
+inline void check_target_exp(int64_t target_exp, const char* op_name) {
+  TORCH_CHECK(target_exp >= -1000 && target_exp <= 1000,
+              "volta_bf16::", op_name, ": target_exp must satisfy |target_exp| <= 1000, got ", target_exp);
+}
+
 // ============================================================================
 // Thin ATen wrappers delegating 100% to volta_bf16::core::*
 // ============================================================================
@@ -57,6 +62,7 @@ inline void check_cublas(cublasStatus_t st, const char* op_name) {
 std::tuple<at::Tensor, at::Tensor> quantize_rows_cuda(const at::Tensor& x, int64_t target_exp) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2,
               "quantize_rows_cuda expects 2D CUDA bfloat16 tensor");
+  check_target_exp(target_exp, "quantize_rows");
   c10::cuda::CUDAGuard device_guard(x.device());
   const int64_t R = x.size(0);
   const int64_t K = x.size(1);
@@ -76,6 +82,7 @@ std::tuple<at::Tensor, at::Tensor> quantize_rows_cuda(const at::Tensor& x, int64
 std::tuple<at::Tensor, at::Tensor> quantize_rows_3d_cuda(const at::Tensor& x, int64_t target_exp) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 3,
               "quantize_rows_3d_cuda expects 3D CUDA bfloat16 tensor");
+  check_target_exp(target_exp, "quantize_rows_3d");
   c10::cuda::CUDAGuard device_guard(x.device());
   const int64_t B = x.size(0);
   const int64_t R = x.size(1);
@@ -100,6 +107,7 @@ std::tuple<at::Tensor, at::Tensor> quantize_rows_folded_cuda(
   TORCH_CHECK(col_exp.is_cuda() && col_exp.scalar_type() == at::kShort &&
                   col_exp.dim() == 1 && col_exp.size(0) == x.size(1),
               "quantize_rows_folded_cuda: col_exp must be 1D int16 matching K");
+  check_target_exp(target_exp, "quantize_rows_folded");
   c10::cuda::CUDAGuard device_guard(x.device());
   auto ce = col_exp.contiguous();
   const int64_t R = x.size(0);
@@ -122,6 +130,7 @@ std::tuple<at::Tensor, at::Tensor> quantize_cols_cuda(
     const at::Tensor& x, int64_t target_exp, const std::optional<at::Tensor>& row_exp) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2,
               "quantize_cols_cuda expects 2D CUDA bfloat16 tensor");
+  check_target_exp(target_exp, "quantize_cols");
   c10::cuda::CUDAGuard device_guard(x.device());
   const int64_t R = x.size(0);
   const int64_t K = x.size(1);
@@ -156,6 +165,7 @@ at::Tensor row_exp_only_cuda(const at::Tensor& x, int64_t target_exp) {
                   x.stride(1) == 1 && (x.size(1) % 8 == 0) && (x.stride(0) % 8 == 0) &&
                   core::is_aligned16(x.data_ptr()),
               "row_exp_only_cuda requires 16-byte aligned 2D BF16 tensor with K%8==0");
+  check_target_exp(target_exp, "row_exp_only");
   c10::cuda::CUDAGuard device_guard(x.device());
   const int64_t M = x.size(0);
   const int64_t K = x.size(1);
@@ -195,16 +205,41 @@ void epilogue_ldexp_2d_cuda(
     float alpha,
     float beta,
     int64_t eb_scalar = 0) {
-  TORCH_CHECK(c_fp32.is_cuda() && c_fp32.scalar_type() == at::kFloat && c_fp32.is_contiguous(),
-              "epilogue_ldexp_2d_cuda expects contiguous CUDA float32 c_fp32");
+  TORCH_CHECK(c_fp32.is_cuda() && c_fp32.scalar_type() == at::kFloat && c_fp32.dim() == 2 &&
+                  c_fp32.is_contiguous(),
+              "epilogue_ldexp_2d_cuda expects contiguous 2D CUDA float32 c_fp32");
   c10::cuda::CUDAGuard device_guard(c_fp32.device());
   const int64_t M = c_fp32.size(0);
   const int64_t Nc = c_fp32.size(1);
+  TORCH_CHECK(ea.is_cuda() && ea.device() == c_fp32.device() && ea.scalar_type() == at::kShort &&
+                  ea.dim() == 1 && ea.size(0) == M,
+              "epilogue_ldexp_2d_cuda: ea must be 1D int16 CUDA tensor on same device with length M");
+  TORCH_CHECK(out.is_cuda() && out.device() == c_fp32.device() && out.scalar_type() == at::kBFloat16 &&
+                  out.dim() == 2 && out.size(0) == M && n_offset >= 0 && out.size(1) >= n_offset + Nc,
+              "epilogue_ldexp_2d_cuda: out must be 2D bfloat16 CUDA tensor on same device covering [0:M, n_offset:n_offset+Nc]");
+  const bool has_eb = eb.has_value() && eb->defined();
+  TORCH_CHECK(!(has_eb && eb_scalar != 0),
+              "epilogue_ldexp: eb and non-zero eb_scalar are mutually exclusive");
+  if (has_eb) {
+    TORCH_CHECK(eb->is_cuda() && eb->device() == c_fp32.device() && eb->scalar_type() == at::kShort &&
+                    eb->dim() == 1 && eb->size(0) >= Nc,
+                "epilogue_ldexp_2d_cuda: eb must be 1D int16 CUDA tensor on same device with length >= Nc");
+    if (eb->size(0) > Nc) {
+      TORCH_CHECK(eb->size(0) >= n_offset + Nc,
+                  "epilogue_ldexp_2d_cuda: eb length must cover n_offset + Nc");
+    }
+  }
+  if (bias.has_value() && bias->defined()) {
+    TORCH_CHECK(bias->is_cuda() && bias->device() == c_fp32.device() &&
+                    bias->scalar_type() == at::kBFloat16 && bias->dim() <= 2,
+                "epilogue_ldexp_2d_cuda: bias must be <=2D bfloat16 CUDA tensor on same device");
+  }
   if (M == 0 || Nc == 0) return;
 
+  auto ea_contig = ea.contiguous();
   at::Tensor eb_contig;
   const int16_t* eb_ptr = nullptr;
-  if (eb.has_value() && eb->defined()) {
+  if (has_eb) {
     eb_contig = eb->contiguous();
     const int64_t eb_off = (eb_contig.size(0) > Nc) ? n_offset : 0;
     eb_ptr = eb_contig.data_ptr<int16_t>() + eb_off;
@@ -232,7 +267,7 @@ void epilogue_ldexp_2d_cuda(
   check_cuda(
       core::epilogue_ldexp_2d(
           c_fp32.data_ptr<float>(),
-          ea.data_ptr<int16_t>(),
+          ea_contig.data_ptr<int16_t>(),
           eb_ptr,
           bias_ptr,
           bias_sm,
@@ -1491,6 +1526,8 @@ at::Tensor op_epilogue_ldexp_cuda(
     double alpha,
     double beta,
     int64_t eb_scalar) {
+  TORCH_CHECK(c_fp32.is_cuda() && c_fp32.scalar_type() == at::kFloat && c_fp32.dim() == 2,
+              "epilogue_ldexp expects 2D CUDA float32 c_fp32");
   c10::cuda::CUDAGuard device_guard(c_fp32.device());
   auto out = at::empty({c_fp32.size(0), c_fp32.size(1)}, c_fp32.options().dtype(at::kBFloat16));
   epilogue_ldexp_2d_cuda(c_fp32.contiguous(), ea.contiguous(), eb, bias, out, 0,
@@ -1512,6 +1549,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> op_pack_tensor_audit_cuda(
     const at::Tensor& x, int64_t target_exp) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16,
               "pack_tensor_audit expects CUDA bfloat16 tensor");
+  check_target_exp(target_exp, "pack_tensor_audit");
   c10::cuda::CUDAGuard device_guard(x.device());
   auto xc = x.contiguous();
   auto y = at::empty(xc.sizes(), xc.options().dtype(at::kHalf));
@@ -1533,11 +1571,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> op_pack_tensor_audit_cuda(
 
 std::tuple<at::Tensor, at::Tensor> op_pack_tensor_inplace_audit_cuda(
     at::Tensor x_buf, int64_t target_exp) {
+  TORCH_CHECK(!x_buf.requires_grad(),
+              "pack_tensor_inplace_audit does not allow requires_grad=True tensors (detach or use .data)");
   TORCH_CHECK(x_buf.is_cuda() && x_buf.is_contiguous() &&
                   (x_buf.scalar_type() == at::kBFloat16 ||
                    x_buf.scalar_type() == at::kUInt16 ||
                    x_buf.scalar_type() == at::kShort),
               "pack_tensor_inplace_audit expects contiguous 2-byte CUDA bfloat16/uint16/int16 tensor");
+  check_target_exp(target_exp, "pack_tensor_inplace_audit");
   c10::cuda::CUDAGuard device_guard(x_buf.device());
   auto exp_i16 = at::empty({1}, x_buf.options().dtype(at::kShort));
   auto loss_count = at::empty({1}, x_buf.options().dtype(at::kLong));
@@ -1552,6 +1593,9 @@ std::tuple<at::Tensor, at::Tensor> op_pack_tensor_inplace_audit_cuda(
           reinterpret_cast<uint32_t*>(max_bits_ws.data_ptr<int32_t>()),
           x_buf.numel(), static_cast<int>(target_exp), stream),
       "pack_tensor_inplace_audit");
+  if (auto* impl = x_buf.unsafeGetTensorImpl()) {
+    impl->bump_version();
+  }
   return {exp_i16, loss_count};
 }
 
@@ -1559,6 +1603,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> op_pack_rows_audit_cuda(
     const at::Tensor& x, int64_t target_exp) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2,
               "pack_rows_audit expects 2D CUDA bfloat16 tensor");
+  check_target_exp(target_exp, "pack_rows_audit");
   c10::cuda::CUDAGuard device_guard(x.device());
   const int64_t R = x.size(0);
   const int64_t K = x.size(1);
@@ -1579,12 +1624,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> op_pack_rows_audit_cuda(
 
 std::tuple<at::Tensor, at::Tensor> op_pack_rows_inplace_audit_cuda(
     at::Tensor x_buf, int64_t target_exp) {
+  TORCH_CHECK(!x_buf.requires_grad(),
+              "pack_rows_inplace_audit does not allow requires_grad=True tensors (detach or use .data)");
   TORCH_CHECK(x_buf.is_cuda() && x_buf.dim() == 2 &&
-                  x_buf.stride(1) == 1 && x_buf.stride(0) >= x_buf.size(1) &&
+                  x_buf.stride(1) == 1 && (x_buf.size(0) <= 1 || x_buf.stride(0) >= x_buf.size(1)) &&
                   (x_buf.scalar_type() == at::kBFloat16 ||
                    x_buf.scalar_type() == at::kUInt16 ||
                    x_buf.scalar_type() == at::kShort),
               "pack_rows_inplace_audit expects row-major 2D 2-byte CUDA tensor");
+  check_target_exp(target_exp, "pack_rows_inplace_audit");
   c10::cuda::CUDAGuard device_guard(x_buf.device());
   const int64_t R = x_buf.size(0);
   const int64_t K = x_buf.size(1);
@@ -1599,6 +1647,9 @@ std::tuple<at::Tensor, at::Tensor> op_pack_rows_inplace_audit_cuda(
           reinterpret_cast<uint64_t*>(loss_count.data_ptr<int64_t>()),
           R, K, x_buf.stride(0), 1, x_buf.stride(0), static_cast<int>(target_exp), stream),
       "pack_rows_inplace_audit");
+  if (auto* impl = x_buf.unsafeGetTensorImpl()) {
+    impl->bump_version();
+  }
   return {e_inv, loss_count};
 }
 
@@ -1609,11 +1660,12 @@ at::Tensor op_unpack_fp16_embedding_cuda(
     int64_t padding_idx) {
   TORCH_CHECK(w16.is_cuda() && w16.scalar_type() == at::kHalf && w16.dim() == 2,
               "unpack_fp16_embedding expects 2D CUDA float16 w16");
-  TORCH_CHECK(exp_i16.is_cuda() && exp_i16.scalar_type() == at::kShort,
-              "unpack_fp16_embedding expects CUDA int16 exp_i16");
-  TORCH_CHECK(indices.is_cuda() &&
+  TORCH_CHECK(exp_i16.is_cuda() && exp_i16.device() == w16.device() &&
+                  exp_i16.scalar_type() == at::kShort,
+              "unpack_fp16_embedding expects CUDA int16 exp_i16 on the same device as w16");
+  TORCH_CHECK(indices.is_cuda() && indices.device() == w16.device() &&
                   (indices.scalar_type() == at::kInt || indices.scalar_type() == at::kLong),
-              "unpack_fp16_embedding expects CUDA int32 or int64 indices");
+              "unpack_fp16_embedding expects CUDA int32 or int64 indices on the same device as w16");
   c10::cuda::CUDAGuard device_guard(w16.device());
   const int64_t V = w16.size(0);
   const int64_t H = w16.size(1);
