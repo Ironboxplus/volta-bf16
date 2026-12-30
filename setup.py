@@ -80,7 +80,11 @@ def get_extensions():
         ]
 
     nvcc_flags = ["-O3", cxx_std, "--expt-relaxed-constexpr", "-Xptxas", "-v"] + gencode
-    include_dirs = ["volta_bf16/core", "volta_bf16/torch"] + _nvidia_pip_dirs("include")
+    root = pathlib.Path(__file__).resolve().parent
+    include_dirs = [
+        str(root / "volta_bf16" / "core"),
+        str(root / "volta_bf16" / "torch"),
+    ] + _nvidia_pip_dirs("include")
     library_dirs = _nvidia_pip_dirs("lib")
     extra_link_args = []
     cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
