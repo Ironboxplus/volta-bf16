@@ -1,0 +1,23 @@
+# Python / Build
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+*.whl
+
+# CUDA / CUTLASS vendor cache
+third_party/cutlass/
+.cache/
+
+# Private / Local notes (never commit)
+*.local.*
+.env
+WORKLIST.md
+JOURNAL.md
+PLAN-*.md
