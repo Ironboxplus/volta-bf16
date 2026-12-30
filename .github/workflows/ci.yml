@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "dev/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: "Jobs to run: all, lint-and-cpu-tests, compile-cuda-sm70-sm75"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - lint-and-cpu-tests
+          - compile-cuda-sm70-sm75
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-cpu-tests:
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'lint-and-cpu-tests'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Install CPU test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0
+          pip install pytest ruff
+          pip install --no-build-isolation --no-deps -e .
+      - name: Ruff lint
+        run: ruff check volta_bf16 tests bench setup.py
+      - name: Verify LF line endings and zero private data
+        run: |
+          python - <<'EOF'
+          import re, subprocess, sys
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          crlf = []
+          leaks = []
+          private_patterns = [
+              re.compile(r"\b192\.168\.\d+\.\d+\b"),
+              re.compile(r"\b10\.\d+\.\d+\.\d+\b"),
+              re.compile(r"\b172\.(1[6-9]|2\d|3[01])\.\d+\.\d+\b"),
+              re.compile(r"/mnt/(?:nvme-disk|6t-disk|lsb)/"),
+              re.compile(r"[A-Za-z]:\\\\Users\\\\"),
+          ]
+          for f in files:
+              if f == ".github/workflows/ci.yml":
+                  continue
+              data = open(f, "rb").read()
+              if b"\r\n" in data:
+                  crlf.append(f)
+              try:
+                  txt = data.decode("utf-8")
+              except UnicodeDecodeError:
+                  continue
+              for pat in private_patterns:
+                  if pat.search(txt):
+                      leaks.append((f, pat.pattern))
+          if crlf:
+              print("CRLF detected in:", crlf)
+              sys.exit(1)
+          if leaks:
+              print("Private pattern detected:", leaks)
+              sys.exit(1)
+          print(f"Hygiene OK across {len(files)} tracked files (LF only, zero private strings).")
+          EOF
+      - name: Run CPU unit tests
+        run: pytest -v tests/test_cpu_math_and_config.py
+
+  compile-cuda-sm70-sm75:
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'compile-cuda-sm70-sm75'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-cu128-torch280-v2-${{ runner.os }}
+      - name: Install CUDA 12.8.1 toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: "12.8.1"
+          method: network
+          sub-packages: '["nvcc", "cudart-dev", "cccl", "cuobjdump", "libcublas-dev"]'
+          use-github-cache: "false"
+      - name: Install PyTorch cu128 & build tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.8.0
+          pip install ninja setuptools wheel
+      - name: Build volta_bf16._C for sm_70 + sm_75
+        env:
+          VOLTA_BF16_BUILD_EXT: "1"
+          MAX_JOBS: "4"
+        run: |
+          nvcc --version
+          python setup.py build_ext --inplace
+      - name: Verify sm_70 and sm_75 SASS and exported ops
+        run: |
+          SO=$(ls volta_bf16/_C*.so)
+          echo "Inspecting $SO"
+          ELFS=$(cuobjdump --list-elf "$SO")
+          echo "$ELFS"
+          echo "$ELFS" | grep -q "sm_70"
+          echo "$ELFS" | grep -q "sm_75"
+          python -c "import torch, volta_bf16._C as m; print('Loaded _C:', sorted(d for d in dir(m) if not d.startswith('_'))); print('Custom ops:', sorted(dir(torch.ops.volta_bf16)))"
+      - name: Upload built extension artifact (2-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: volta-bf16-ext-cu128-sm70-sm75
+          path: volta_bf16/_C*.so
+          retention-days: 2

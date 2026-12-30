@@ -1,0 +1,72 @@
+"""Build script for volta-bf16 C++/CUDA extension (sm_70 + sm_75 on CUDA 12; sm_75 on CUDA 13+)."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from setuptools import setup
+
+
+def _env_true(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _detect_nvcc_major() -> int | None:
+    for nvcc in (
+        os.path.join(os.environ.get("CUDA_HOME", ""), "bin", "nvcc") if os.environ.get("CUDA_HOME") else "",
+        "nvcc",
+    ):
+        if not nvcc:
+            continue
+        try:
+            out = subprocess.check_output([nvcc, "--version"], text=True, stderr=subprocess.STDOUT)
+            m = re.search(r"release\s+(\d+)\.(\d+)", out)
+            if m:
+                return int(m.group(1))
+        except Exception:
+            continue
+    return None
+
+
+def get_extensions():
+    if not _env_true("VOLTA_BF16_BUILD_EXT"):
+        return [], {}
+
+    from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+
+    cuda_major = _detect_nvcc_major()
+    if cuda_major is not None and cuda_major >= 13:
+        gencode = [
+            "-gencode=arch=compute_75,code=sm_75",
+            "-gencode=arch=compute_75,code=compute_75",
+        ]
+    else:
+        gencode = [
+            "-gencode=arch=compute_70,code=sm_70",
+            "-gencode=arch=compute_75,code=sm_75",
+            "-gencode=arch=compute_75,code=compute_75",
+        ]
+
+    nvcc_flags = ["-O3", "-std=c++17", "--expt-relaxed-constexpr", "-Xptxas", "-v"] + gencode
+    ext_modules = [
+        CUDAExtension(
+            name="volta_bf16._C",
+            sources=[
+                "volta_bf16/csrc/volta_bf16_ops.cpp",
+                "volta_bf16/csrc/volta_bf16_kernels.cu",
+                "volta_bf16/csrc/gemm_sm75.cu",
+            ],
+            include_dirs=["volta_bf16/csrc"],
+            libraries=["cublas"],
+            extra_compile_args={
+                "cxx": ["-O3", "-std=c++17"],
+                "nvcc": nvcc_flags,
+            },
+        )
+    ]
+    return ext_modules, {"build_ext": BuildExtension}
+
+
+ext_modules, cmdclass = get_extensions()
+setup(ext_modules=ext_modules, cmdclass=cmdclass)

@@ -1,0 +1,152 @@
+"""Reference & CUDA custom-op wrappers for signed integer-exponent ldexp quantization."""
+
+from __future__ import annotations
+
+import torch
+
+from ._ext import available, ext
+from .config import TARGET_EXP
+
+
+def _frexp_exp_pos_finite(ax: torch.Tensor) -> torch.Tensor:
+    """Exact IEEE frexp exponent e for positive finite float32 tensor (handles subnormals)."""
+    _, e = torch.frexp(ax)
+    return e.to(torch.int32)
+
+
+def _safe_ldexp(x: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
+    """Exact IEEE ldexp for arbitrary shifts (avoids float32 2^shift overflow in torch.ldexp for |shift|>127)."""
+    return torch.ldexp(x.double(), shift).float()
+
+
+def quantize_rows_ref(x: torch.Tensor, target_exp: int = TARGET_EXP) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch reference: 2D BF16 -> (FP16, int16 e_inv) using finite-only amax & ldexp."""
+    xf = x.float()
+    finite_mask = torch.isfinite(xf)
+    finite_abs = torch.where(finite_mask, xf.abs(), torch.zeros_like(xf))
+    amax = finite_abs.amax(dim=-1)
+    has_nz = amax > 0
+    safe_amax = torch.where(has_nz, amax, torch.ones_like(amax))
+    e_inv = torch.where(has_nz, _frexp_exp_pos_finite(safe_amax) - target_exp, torch.zeros_like(amax, dtype=torch.int32))
+    shift = -e_inv[:, None]
+    y16 = _safe_ldexp(xf, shift).to(torch.float16)
+    return y16, e_inv.to(torch.int16)
+
+
+def quantize_rows_folded_ref(
+    x: torch.Tensor, col_exp: torch.Tensor, target_exp: int = TARGET_EXP
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch reference for contraction-axis exponent folding without FP32 overflow."""
+    xf = x.float()
+    ce = col_exp.to(torch.int32)[None, :]
+    ax = xf.abs()
+    valid = torch.isfinite(ax) & (ax > 0)
+    safe_ax = torch.where(valid, ax, torch.ones_like(ax))
+    elem_exp = _frexp_exp_pos_finite(safe_ax) + ce
+    neg_inf = torch.full_like(elem_exp, -1_000_000)
+    max_exp = torch.where(valid, elem_exp, neg_inf).amax(dim=-1)
+    has_nz = max_exp > -1_000_000
+    e_inv = torch.where(has_nz, max_exp - target_exp, torch.zeros_like(max_exp))
+    net_shift = ce - e_inv[:, None]
+    y16 = _safe_ldexp(xf, net_shift).to(torch.float16)
+    return y16, e_inv.to(torch.int16)
+
+
+def quantize_cols_ref(
+    x: torch.Tensor, target_exp: int = TARGET_EXP, row_exp: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch reference: 2D BF16 -> (FP16, int16 e_inv) quantized per column."""
+    if row_exp is None:
+        y16_t, e_inv = quantize_rows_ref(x.transpose(0, 1), target_exp=target_exp)
+        return y16_t.transpose(0, 1).contiguous(), e_inv
+    y16_t, e_inv = quantize_rows_folded_ref(x.transpose(0, 1), row_exp, target_exp=target_exp)
+    return y16_t.transpose(0, 1).contiguous(), e_inv
+
+
+def epilogue_ldexp_ref(
+    c_fp32: torch.Tensor,
+    ea: torch.Tensor,
+    eb: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+) -> torch.Tensor:
+    """Pure-PyTorch reference: ldexp(c_fp32, ea + eb) * alpha + beta * bias -> single RN to BF16."""
+    exp_sum = ea.to(torch.int32)[:, None]
+    if eb is not None:
+        exp_sum = exp_sum + eb.to(torch.int32)[None, :]
+    val = _safe_ldexp(c_fp32.float(), exp_sum)
+    if alpha != 1.0:
+        val = val * alpha
+    if bias is not None and beta != 0.0:
+        val = val + beta * bias.float()
+    return val.to(torch.bfloat16)
+
+
+def scaled_matmul_ref(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    target_exp: int = TARGET_EXP,
+) -> torch.Tensor:
+    """Pure-PyTorch reference of full integer-exponent scaled BF16 GEMM (works on CPU & CUDA)."""
+    a16, ea = quantize_rows_ref(a, target_exp=target_exp)
+    b16, eb = quantize_cols_ref(b, target_exp=target_exp)
+    c32 = a16.float() @ b16.float()
+    return epilogue_ldexp_ref(c32, ea, eb, bias=bias, alpha=alpha, beta=beta)
+
+
+def compute_chunk_plan(M: int, N: int, chunk_mb: int = 128) -> tuple[int, int]:
+    """Compute (m_chunk, n_chunk) capping FP32 scratch buffer to chunk_mb MiB."""
+    chunk_bytes = max(16, chunk_mb) * 1024 * 1024
+    if M * N * 4 <= chunk_bytes:
+        return M, N
+    max_elems = chunk_bytes // 4
+    nc = max_elems // max(1, M)
+    if nc >= 128:
+        return M, min(N, (nc // 128) * 128)
+    n_chunk = min(N, 128)
+    mc = max_elems // max(1, n_chunk)
+    m_chunk = max(1, min(M, (mc // 64) * 64 if mc >= 64 else mc))
+    return m_chunk, n_chunk
+
+
+def quantize_rows(x: torch.Tensor, target_exp: int = TARGET_EXP) -> tuple[torch.Tensor, torch.Tensor]:
+    if x.is_cuda and available():
+        ext()
+        return torch.ops.volta_bf16.quantize_rows(x, target_exp)
+    return quantize_rows_ref(x, target_exp=target_exp)
+
+
+def quantize_rows_folded(
+    x: torch.Tensor, col_exp: torch.Tensor, target_exp: int = TARGET_EXP
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if x.is_cuda and available():
+        ext()
+        return torch.ops.volta_bf16.quantize_rows_folded(x, col_exp, target_exp)
+    return quantize_rows_folded_ref(x, col_exp, target_exp=target_exp)
+
+
+def quantize_cols(
+    x: torch.Tensor, target_exp: int = TARGET_EXP, row_exp: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if x.is_cuda and available():
+        ext()
+        return torch.ops.volta_bf16.quantize_cols(x, target_exp, row_exp)
+    return quantize_cols_ref(x, target_exp=target_exp, row_exp=row_exp)
+
+
+def epilogue_ldexp(
+    c_fp32: torch.Tensor,
+    ea: torch.Tensor,
+    eb: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+) -> torch.Tensor:
+    if c_fp32.is_cuda and available():
+        ext()
+        return torch.ops.volta_bf16.epilogue_ldexp(c_fp32, ea, eb, bias, float(alpha), float(beta))
+    return epilogue_ldexp_ref(c_fp32, ea, eb, bias=bias, alpha=alpha, beta=beta)

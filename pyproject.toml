@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "volta-bf16"
+version = "0.2.0"
+description = "Fast zero-sync BF16 training and inference on Volta (sm_70) and Turing (sm_75) FP16 Tensor Cores via ATen CUDA dispatch overrides"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4",
+    "ninja",
+]
+keywords = [
+    "bf16",
+    "bfloat16",
+    "fp16",
+    "volta",
+    "v100",
+    "turing",
+    "tensor-cores",
+    "pytorch",
+    "cuda",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0", "ruff>=0.4"]
+
+[project.scripts]
+volta-bf16 = "volta_bf16.__main__:main"
+volta-bf16-run = "volta_bf16.sitecustomize_hook:cli_run"
+
+[tool.setuptools.packages.find]
+include = ["volta_bf16*"]
+
+[tool.setuptools.package-data]
+volta_bf16 = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.cpp", "csrc/*.h"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
