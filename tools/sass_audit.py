@@ -282,8 +282,13 @@ def audit_binary(binary_path: Path, require_archs: list[str] | None = None) -> S
         [cuobjdump, "-sass", str(binary_path)],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(
+            f"{cuobjdump} -sass {binary_path} failed (exit {proc.returncode}): {detail}"
+        )
     return audit_sass_text(proc.stdout, require_archs=require_archs, binary_name=binary_path.name)
 
 

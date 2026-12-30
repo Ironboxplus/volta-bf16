@@ -125,9 +125,10 @@ jobs:
           method: network
           sub-packages: '["nvcc", "cudart-dev", "cccl", "cuobjdump"]'
           use-github-cache: "false"
-      - name: Install cuBLAS / cuSPARSE / cuSOLVER dev headers
+      - name: Install cuBLAS / cuSPARSE / cuSOLVER dev headers & nvdisasm
         run: |
           sudo apt-get install -y \
+            cuda-nvdisasm-${{ matrix.cuda_apt }} \
             libcublas-dev-${{ matrix.cuda_apt }} \
             libcusparse-dev-${{ matrix.cuda_apt }} \
             libcusolver-dev-${{ matrix.cuda_apt }} || true
