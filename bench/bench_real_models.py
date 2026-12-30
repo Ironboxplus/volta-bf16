@@ -148,11 +148,11 @@ def main() -> None:
 
         e_nat = base_emb.clone().requires_grad_(True)
         volta_bf16.disable()
-        _extract_logits(m_bf16(inputs_embeds=e_nat, attention_mask=inputs["attention_mask"])).float().sum().backward()
+        _extract_logits(m_bf16(inputs_embeds=e_nat, attention_mask=inputs["attention_mask"])).float().mean().backward()
 
         e_vbf = base_emb.clone().requires_grad_(True)
         with volta_bf16.enabled(force=True, cache_mb=args.cache_mb):
-            _extract_logits(m_bf16(inputs_embeds=e_vbf, attention_mask=inputs["attention_mask"])).float().sum().backward()
+            _extract_logits(m_bf16(inputs_embeds=e_vbf, attention_mask=inputs["attention_mask"])).float().mean().backward()
         grad_cos = F.cosine_similarity(e_vbf.grad.float().flatten(), e_nat.grad.float().flatten(), dim=0).item()
         print(f"[Frozen-weight input-grad check] grad_cos={grad_cos:.6f}")
 

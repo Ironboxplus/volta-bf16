@@ -314,6 +314,15 @@ class WeightAndRowCache {
     ephemeral_bytes_ += b;
   }
 
+  bool will_fit(int8_t device, size_t entry_bytes) {
+    const int64_t cfg_mb = g_cache_mb.load(std::memory_order_relaxed);
+    if (cfg_mb == 0) return false;
+    std::lock_guard<std::mutex> lock(mu_);
+    prune_expired_locked(device);
+    size_t budget = get_budget_bytes_locked(device, cfg_mb);
+    return used_bytes_[device] + entry_bytes <= budget;
+  }
+
   void clear() {
     std::lock_guard<std::mutex> lock(mu_);
     weight_map_.clear();
@@ -577,6 +586,74 @@ void bf16_gemm_2d_impl(
 
   // Case 3A: mat2 is W.t() (col-major (K, N), physical (N, K)) — standard F.linear forward!
   if (mat2_cacheable && mat2_transposed) {
+    const int64_t chunk_bytes = std::max<int64_t>(16, g_chunk_mb.load(std::memory_order_relaxed)) * 1024LL * 1024LL;
+    const bool stream_uncached_w =
+        (hit2 != 1) && (static_cast<int64_t>(phys2.nbytes()) > chunk_bytes) &&
+        !g_cache.will_fit(key2.device, phys2.nbytes());
+
+    if (stream_uncached_w) {
+      // Streaming N-chunked quantization for giant uncached projections (e.g. lm_head 1.02 GiB on 16GB V100):
+      // bounds BOTH w16 chunk AND FP32 scratch to <= chunk_bytes each!
+      g_stats.cache_misses.fetch_add(1, std::memory_order_relaxed);
+      g_stats.gemm_tc_calls.fetch_add(1, std::memory_order_relaxed);
+      g_stats.n_chunked_calls.fetch_add(1, std::memory_order_relaxed);
+
+      at::Tensor a16, ea;
+      CacheKey key1;
+      at::Tensor phys1;
+      bool mat1_transposed = false;
+      uint32_t ver1 = 0;
+      bool can_ephem = !capturing &&
+                       WeightAndRowCache::canonical_2d(mat1, key1, phys1, mat1_transposed) &&
+                       !mat1_transposed && get_tensor_version(mat1, ver1);
+      if (!can_ephem || !g_cache.lookup_ephemeral(key1, ver1, a16, ea)) {
+        std::tie(a16, ea) = quantize_rows_cuda(mat1, kTargetExp);
+        if (can_ephem) {
+          g_cache.store_ephemeral(key1, phys1, ver1, a16, ea, capturing);
+        }
+      }
+
+      int64_t max_n_for_w = chunk_bytes / std::max<int64_t>(1, K * static_cast<int64_t>(sizeof(__half)));
+      int64_t max_n_for_c = chunk_bytes / std::max<int64_t>(1, M * static_cast<int64_t>(sizeof(float)));
+      int64_t nc_lim = std::min(max_n_for_w, max_n_for_c);
+      int64_t n_chunk = (nc_lim >= 128) ? std::min<int64_t>(N, (nc_lim / 128) * 128)
+                                        : std::max<int64_t>(1, std::min<int64_t>(N, nc_lim));
+      int64_t m_chunk = M;
+      if (m_chunk * n_chunk * static_cast<int64_t>(sizeof(float)) > chunk_bytes) {
+        int64_t mc = (chunk_bytes / static_cast<int64_t>(sizeof(float))) / std::max<int64_t>(1, n_chunk);
+        m_chunk = std::max<int64_t>(1, std::min<int64_t>(M, (mc >= 64) ? ((mc / 64) * 64) : mc));
+      }
+
+      cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+      auto scratch = at::empty({m_chunk, n_chunk}, target_out.options().dtype(at::kFloat));
+      const __half* a_base = reinterpret_cast<const __half*>(a16.data_ptr());
+      const int64_t lda = a16.stride(0);
+
+      for (int64_t n0 = 0; n0 < N; n0 += n_chunk) {
+        const int64_t nc = std::min<int64_t>(n_chunk, N - n0);
+        auto [w16_c, ew_c] = quantize_rows_cuda(phys2.narrow(0, n0, nc), kTargetExp);
+        const __half* b_ptr = reinterpret_cast<const __half*>(w16_c.data_ptr());
+        const int64_t ldb = w16_c.stride(0);
+        for (int64_t m0 = 0; m0 < M; m0 += m_chunk) {
+          const int64_t mc = std::min<int64_t>(m_chunk, M - m0);
+          at::Tensor c_buf = scratch.view({-1}).narrow(0, 0, mc * nc).view({mc, nc});
+          at::Tensor ea_slice = (m0 == 0 && mc == M) ? ea : ea.narrow(0, m0, mc);
+          at::Tensor out_m = (m0 == 0 && mc == M) ? target_out : target_out.narrow(0, m0, mc);
+          std::optional<at::Tensor> bias_m = self_opt;
+          if (self_opt.has_value() && self_opt->defined() && beta != 0.0f && self_opt->dim() == 2 &&
+              self_opt->size(0) == M && (m0 != 0 || mc != M)) {
+            bias_m = self_opt->narrow(0, m0, mc);
+          }
+          cublas_gemm_16f_to_32f(
+              handle, false, true, mc, nc, K, b_ptr, ldb, a_base + m0 * lda, lda,
+              c_buf.data_ptr<float>(), nc);
+          epilogue_ldexp_2d_cuda(c_buf, ea_slice, ew_c, bias_m, out_m, n0, alpha, beta);
+        }
+      }
+      if (need_tmp_out) out.copy_(target_out);
+      return;
+    }
+
     if (hit2 == 1) {
       g_stats.cache_hits.fetch_add(1, std::memory_order_relaxed);
     } else {

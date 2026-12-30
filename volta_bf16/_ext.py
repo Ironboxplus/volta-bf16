@@ -16,6 +16,7 @@ _CSRC = _HERE / "csrc"
 
 _ext_mod = None
 _ext_failed: Exception | None = None
+_warned_unavailable = False
 
 
 def _ensure_cuda_home() -> None:
@@ -174,11 +175,14 @@ def ext():
 
 def available() -> bool:
     """Return True if the CUDA C++ extension is loaded or can be built."""
+    global _warned_unavailable
     try:
         ext()
         return True
     except Exception as exc:
-        warnings.warn(f"volta_bf16 CUDA extension unavailable ({exc}); using fallback", stacklevel=2)
+        if not _warned_unavailable:
+            _warned_unavailable = True
+            warnings.warn(f"volta_bf16 CUDA extension unavailable ({exc}); using fallback", stacklevel=2)
         return False
 
 

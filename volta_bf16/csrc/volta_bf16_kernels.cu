@@ -1126,7 +1126,8 @@ void epilogue_ldexp_2d_cuda(
   const int64_t Nc = c_fp32.size(1);
   if (M == 0 || Nc == 0) return;
 
-  const int16_t* eb_ptr = (eb.has_value() && eb->defined()) ? (eb->data_ptr<int16_t>() + n_offset) : nullptr;
+  const int64_t eb_off = (eb.has_value() && eb->defined() && eb->size(0) > Nc) ? n_offset : 0;
+  const int16_t* eb_ptr = (eb.has_value() && eb->defined()) ? (eb->data_ptr<int16_t>() + eb_off) : nullptr;
 
   const __nv_bfloat16* bias_ptr = nullptr;
   int64_t bias_sm = 0, bias_sn = 0;
