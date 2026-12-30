@@ -466,6 +466,21 @@ __global__ void row_exp_only_vec_kernel(
 // 5. 2D & 3D ldexpf epilogue kernels (single RN round to BF16)
 // ============================================================================
 
+__global__ void accumulate_ldexp_2d_kernel(
+    const float* __restrict__ c_fp32,
+    const int16_t* __restrict__ ea,
+    float* __restrict__ acc_fp32,
+    int64_t M,
+    int64_t N) {
+  const int64_t total = M * N;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total;
+       idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const int64_t m = idx / N;
+    acc_fp32[idx] += ldexpf(c_fp32[idx], static_cast<int>(ea[m]));
+  }
+}
+
 __global__ void epilogue_ldexp_2d_vec_kernel(
     const float* __restrict__ c_fp32,
     const int16_t* __restrict__ ea,
@@ -1108,6 +1123,22 @@ at::Tensor row_exp_only_cuda(const at::Tensor& x, int64_t target_exp) {
       M, K, x.stride(0), static_cast<int>(target_exp));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return e_inv;
+}
+
+void accumulate_ldexp_2d_cuda(
+    const at::Tensor& c_fp32,
+    const at::Tensor& ea,
+    at::Tensor& acc_fp32) {
+  c10::cuda::CUDAGuard device_guard(c_fp32.device());
+  const int64_t M = c_fp32.size(0);
+  const int64_t N = c_fp32.size(1);
+  if (M == 0 || N == 0) return;
+  auto stream = c10::cuda::getCurrentCUDAStream();
+  const int64_t total = M * N;
+  const int blocks = static_cast<int>(std::min<int64_t>((total + 255) / 256, 4096));
+  accumulate_ldexp_2d_kernel<<<blocks, 256, 0, stream>>>(
+      c_fp32.data_ptr<float>(), ea.data_ptr<int16_t>(), acc_fp32.data_ptr<float>(), M, N);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void epilogue_ldexp_2d_cuda(

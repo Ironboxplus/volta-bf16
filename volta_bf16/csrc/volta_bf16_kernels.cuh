@@ -27,6 +27,12 @@ std::tuple<at::Tensor, at::Tensor> quantize_cols_cuda(
 // Fast 1-warp-per-row exponent computation for sm_75 fused GEMM (returns int16 (M,)).
 at::Tensor row_exp_only_cuda(const at::Tensor& x, int64_t target_exp);
 
+// Accumulate ldexpf(c_fp32[m, n], ea[m]) into acc_fp32[m, n] (for streaming K-chunked giant GEMMs).
+void accumulate_ldexp_2d_cuda(
+    const at::Tensor& c_fp32,
+    const at::Tensor& ea,
+    at::Tensor& acc_fp32);
+
 // Apply exact ldexpf(acc, ea[m] + eb[n]) * alpha + beta * bias -> single RN round to BF16.
 // Writes into out[0:M, n_offset:n_offset+Nc] (supports arbitrary out strides & 0D/1D/2D bias broadcast).
 void epilogue_ldexp_2d_cuda(

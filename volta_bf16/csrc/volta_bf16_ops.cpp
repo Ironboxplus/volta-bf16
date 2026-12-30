@@ -745,6 +745,36 @@ void bf16_gemm_2d_impl(
   }
 
   // Case 3D: General uncached 2D GEMM (e.g., dW = dY^T @ X, or uncached dX = dY @ W).
+  // Streaming K-chunked path when row-major mat2 (e.g. lm_head.weight in backward dX = dY @ W)
+  // exceeds chunk_bytes so we never allocate a 1+ GiB quantized weight buffer!
+  const int64_t chunk_bytes_3d = std::max<int64_t>(16, g_chunk_mb.load(std::memory_order_relaxed)) * 1024LL * 1024LL;
+  if (mat2.stride(1) == 1 && static_cast<int64_t>(mat2.nbytes()) > chunk_bytes_3d &&
+      M * N * static_cast<int64_t>(sizeof(float)) <= chunk_bytes_3d) {
+    g_stats.gemm_tc_calls.fetch_add(1, std::memory_order_relaxed);
+    g_stats.n_chunked_calls.fetch_add(1, std::memory_order_relaxed);
+    int64_t kc_lim = chunk_bytes_3d / std::max<int64_t>(1, N * static_cast<int64_t>(sizeof(__half)));
+    int64_t k_chunk = (kc_lim >= 128) ? std::min<int64_t>(K, (kc_lim / 128) * 128)
+                                      : std::max<int64_t>(1, std::min<int64_t>(K, kc_lim));
+    cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+    auto acc_fp32 = at::zeros({M, N}, target_out.options().dtype(at::kFloat));
+    auto c_tmp = at::empty({M, N}, target_out.options().dtype(at::kFloat));
+    for (int64_t k0 = 0; k0 < K; k0 += k_chunk) {
+      const int64_t kc = std::min<int64_t>(k_chunk, K - k0);
+      auto [w16_c, ew_c] = quantize_rows_cuda(mat2.narrow(0, k0, kc), kTargetExp);
+      auto [a16_c, ea_c] = quantize_rows_folded_cuda(mat1.narrow(1, k0, kc), ew_c, kTargetExp);
+      cublas_gemm_16f_to_32f(
+          handle, true, true, M, N, kc,
+          reinterpret_cast<const __half*>(w16_c.data_ptr()), w16_c.stride(0),
+          reinterpret_cast<const __half*>(a16_c.data_ptr()), a16_c.stride(0),
+          c_tmp.data_ptr<float>(), N);
+      accumulate_ldexp_2d_cuda(c_tmp, ea_c, acc_fp32);
+    }
+    auto ea_zero = at::zeros({M}, target_out.options().dtype(at::kShort));
+    epilogue_ldexp_2d_cuda(acc_fp32, ea_zero, std::nullopt, self_opt, target_out, 0, alpha, beta);
+    if (need_tmp_out) out.copy_(target_out);
+    return;
+  }
+
   g_stats.gemm_tc_calls.fetch_add(1, std::memory_order_relaxed);
 
   // Quantize mat1 along K (rows of mat1):
