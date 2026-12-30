@@ -21,9 +21,14 @@ from .config import Config, get_config, reload_config, set_config
 from .ops import (
     compute_chunk_plan,
     epilogue_ldexp,
+    pack_rows_audit,
+    pack_rows_inplace_audit,
+    pack_tensor_audit,
+    pack_tensor_inplace_audit,
     quantize_cols,
     quantize_rows,
     quantize_rows_folded,
+    unpack_fp16_embedding,
 )
 from .sdpa_hook import install_sdpa_hook, is_sdpa_hook_installed, uninstall_sdpa_hook
 from .sitecustomize_hook import install_pth, maybe_enable, uninstall_pth
@@ -185,6 +190,10 @@ __all__ = [
     "is_sdpa_hook_installed",
     "is_supported_gpu",
     "maybe_enable",
+    "pack_rows_audit",
+    "pack_rows_inplace_audit",
+    "pack_tensor_audit",
+    "pack_tensor_inplace_audit",
     "patch",
     "quantize_cols",
     "quantize_rows",
@@ -196,4 +205,5 @@ __all__ = [
     "set_config",
     "stats",
     "uninstall_pth",
+    "unpack_fp16_embedding",
 ]

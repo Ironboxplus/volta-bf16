@@ -12,7 +12,9 @@ import sys
 import warnings
 
 _HERE = pathlib.Path(__file__).parent
-_CSRC = _HERE / "csrc"
+_CORE = _HERE / "core"
+_TORCH = _HERE / "torch"
+_SM75 = _HERE / "sm75"
 
 _ext_mod = None
 _ext_failed: Exception | None = None
@@ -55,6 +57,18 @@ def detect_nvcc_major() -> int | None:
         except Exception:
             continue
     return None
+
+
+def _detect_cxx_std() -> str:
+    try:
+        import torch
+
+        m = re.match(r"(\d+)\.(\d+)", torch.__version__)
+        if m and (int(m.group(1)), int(m.group(2))) >= (2, 10):
+            return "-std=c++20"
+    except Exception:
+        pass
+    return "-std=c++17"
 
 
 def gencode_flags(cuda_major: int | None = None) -> list[str]:
@@ -149,20 +163,25 @@ def ext():
         from torch.utils.cpp_extension import load
 
         sources = [
-            _CSRC / "volta_bf16_ops.cpp",
-            _CSRC / "volta_bf16_kernels.cu",
-            _CSRC / "gemm_sm75.cu",
+            _CORE / "kernels.cu",
+            _TORCH / "volta_bf16_ops.cpp",
+            _SM75 / "gemm_sm75.cu",
         ]
-        header = _CSRC / "volta_bf16_kernels.cuh"
-        tag = _source_hash(sources + [header])
+        headers = [
+            _CORE / "format.cuh",
+            _CORE / "kernels.cuh",
+            _TORCH / "sm75_gemm.h",
+        ]
+        tag = _source_hash(sources + headers)
         cuda_major = detect_nvcc_major()
-        nvcc_flags = ["-O3", "-std=c++17", "--expt-relaxed-constexpr"] + gencode_flags(cuda_major)
+        cxx_std = _detect_cxx_std()
+        nvcc_flags = ["-O3", cxx_std, "--expt-relaxed-constexpr"] + gencode_flags(cuda_major)
 
         _ext_mod = load(
             name=f"volta_bf16_c_{tag}",
             sources=[str(p) for p in sources],
-            extra_include_paths=[str(_CSRC)] + _nvidia_pip_dirs("include"),
-            extra_cflags=["-O3", "-std=c++17"],
+            extra_include_paths=[str(_CORE), str(_TORCH)] + _nvidia_pip_dirs("include"),
+            extra_cflags=["-O3", cxx_std],
             extra_cuda_cflags=nvcc_flags,
             extra_ldflags=_extra_ldflags(),
             verbose=False,

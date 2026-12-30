@@ -1,14 +1,17 @@
-// L0 + L1 C++/ATen Core for volta-bf16:
+// PyTorch / ATen CUDA dispatch & custom-op bridge for volta-bf16.
+// All CUDA kernels live in volta_bf16/core/ (zero duplication).
+//
+// Provides:
 //   - TORCH_LIBRARY(volta_bf16, ...) custom ops + Meta fake impls (torch.compile safe)
 //   - TORCH_LIBRARY_IMPL(aten, CUDA, ...) overriding mm, mm.out, addmm, addmm.out,
 //     bmm, bmm.out, baddbmm, baddbmm.out with direct at::cuda::<op> passthrough
-//   - Direct cublasGemmEx / cublasGemmStridedBatchedEx (16F x 16F -> 32F, CUBLAS_COMPUTE_32F)
-//   - N-chunked (and M-chunked) FP32 workspace capping peak scratch memory
 //   - Static admission weight cache (weak StorageImpl + version_counter invalidation)
-//   - Contraction-axis exponent folding (zero re-quantization of cached W in backward dX)
-//   - Small-M (2..32) BF16 x BF16 FP32-FMA skinny GEMM & narrow-dim FP32 SGEMM
-//   - Optional Turing sm_75 fused GEMM reuse
-#include "volta_bf16_kernels.cuh"
+//   - Contraction-axis exponent folding & N/K-chunked FP32 workspace capping
+//   - Pybind11 runtime control, stats, and SWAR PRMT verification binding
+
+#include "format.cuh"
+#include "kernels.cuh"
+#include "sm75_gemm.h"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -31,11 +34,394 @@
 #include <optional>
 #include <tuple>
 #include <unordered_map>
+#include <vector>
 
 namespace volta_bf16 {
 namespace {
 
-constexpr int64_t kTargetExp = 15;
+constexpr int64_t kTargetExp = core::kDefaultTargetExp;
+
+inline void check_cuda(cudaError_t err, const char* op_name) {
+  TORCH_CHECK(err == cudaSuccess, "volta_bf16::", op_name, " CUDA error: ", cudaGetErrorString(err));
+}
+
+inline void check_cublas(cublasStatus_t st, const char* op_name) {
+  TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS,
+              "volta_bf16::", op_name, " cuBLAS failed with status ", static_cast<int>(st));
+}
+
+// ============================================================================
+// Thin ATen wrappers delegating 100% to volta_bf16::core::*
+// ============================================================================
+
+std::tuple<at::Tensor, at::Tensor> quantize_rows_cuda(const at::Tensor& x, int64_t target_exp) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2,
+              "quantize_rows_cuda expects 2D CUDA bfloat16 tensor");
+  c10::cuda::CUDAGuard device_guard(x.device());
+  const int64_t R = x.size(0);
+  const int64_t K = x.size(1);
+  auto y = at::empty({R, K}, x.options().dtype(at::kHalf));
+  auto e_inv = at::empty({R}, x.options().dtype(at::kShort));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::quantize_rows(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+          reinterpret_cast<__half*>(y.data_ptr()),
+          e_inv.data_ptr<int16_t>(),
+          R, K, x.stride(0), x.stride(1), K, static_cast<int>(target_exp), stream),
+      "quantize_rows");
+  return {y, e_inv};
+}
+
+std::tuple<at::Tensor, at::Tensor> quantize_rows_3d_cuda(const at::Tensor& x, int64_t target_exp) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 3,
+              "quantize_rows_3d_cuda expects 3D CUDA bfloat16 tensor");
+  c10::cuda::CUDAGuard device_guard(x.device());
+  const int64_t B = x.size(0);
+  const int64_t R = x.size(1);
+  const int64_t K = x.size(2);
+  auto y = at::empty({B, R, K}, x.options().dtype(at::kHalf));
+  auto e_inv = at::empty({B, R}, x.options().dtype(at::kShort));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::quantize_rows_3d(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+          reinterpret_cast<__half*>(y.data_ptr()),
+          e_inv.data_ptr<int16_t>(),
+          B, R, K, x.stride(0), x.stride(1), x.stride(2), static_cast<int>(target_exp), stream),
+      "quantize_rows_3d");
+  return {y, e_inv};
+}
+
+std::tuple<at::Tensor, at::Tensor> quantize_rows_folded_cuda(
+    const at::Tensor& x, const at::Tensor& col_exp, int64_t target_exp) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2,
+              "quantize_rows_folded_cuda expects 2D CUDA bfloat16 tensor");
+  TORCH_CHECK(col_exp.is_cuda() && col_exp.scalar_type() == at::kShort &&
+                  col_exp.dim() == 1 && col_exp.size(0) == x.size(1),
+              "quantize_rows_folded_cuda: col_exp must be 1D int16 matching K");
+  c10::cuda::CUDAGuard device_guard(x.device());
+  auto ce = col_exp.contiguous();
+  const int64_t R = x.size(0);
+  const int64_t K = x.size(1);
+  auto y = at::empty({R, K}, x.options().dtype(at::kHalf));
+  auto e_inv = at::empty({R}, x.options().dtype(at::kShort));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::quantize_rows_folded(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+          ce.data_ptr<int16_t>(),
+          reinterpret_cast<__half*>(y.data_ptr()),
+          e_inv.data_ptr<int16_t>(),
+          R, K, x.stride(0), x.stride(1), K, static_cast<int>(target_exp), stream),
+      "quantize_rows_folded");
+  return {y, e_inv};
+}
+
+std::tuple<at::Tensor, at::Tensor> quantize_cols_cuda(
+    const at::Tensor& x, int64_t target_exp, const std::optional<at::Tensor>& row_exp) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2,
+              "quantize_cols_cuda expects 2D CUDA bfloat16 tensor");
+  c10::cuda::CUDAGuard device_guard(x.device());
+  const int64_t R = x.size(0);
+  const int64_t K = x.size(1);
+  auto y = at::empty({R, K}, x.options().dtype(at::kHalf));
+  auto e_inv = at::empty({K}, x.options().dtype(at::kShort));
+  if (K == 0) return {y, e_inv};
+  auto col_max_ws = at::empty({K}, x.options().dtype(at::kInt));
+  at::Tensor re_contig;
+  const int16_t* re_ptr = nullptr;
+  if (row_exp.has_value() && row_exp->defined()) {
+    TORCH_CHECK(row_exp->is_cuda() && row_exp->scalar_type() == at::kShort &&
+                    row_exp->dim() == 1 && row_exp->size(0) == R,
+                "quantize_cols_cuda: row_exp must be 1D int16 matching R");
+    re_contig = row_exp->contiguous();
+    re_ptr = re_contig.data_ptr<int16_t>();
+  }
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::quantize_cols(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+          re_ptr,
+          reinterpret_cast<__half*>(y.data_ptr()),
+          e_inv.data_ptr<int16_t>(),
+          col_max_ws.data_ptr<int32_t>(),
+          R, K, x.stride(0), x.stride(1), static_cast<int>(target_exp), stream),
+      "quantize_cols");
+  return {y, e_inv};
+}
+
+at::Tensor row_exp_only_cuda(const at::Tensor& x, int64_t target_exp) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2 &&
+                  x.stride(1) == 1 && (x.size(1) % 8 == 0) && (x.stride(0) % 8 == 0) &&
+                  core::is_aligned16(x.data_ptr()),
+              "row_exp_only_cuda requires 16-byte aligned 2D BF16 tensor with K%8==0");
+  c10::cuda::CUDAGuard device_guard(x.device());
+  const int64_t M = x.size(0);
+  const int64_t K = x.size(1);
+  auto e_inv = at::empty({M}, x.options().dtype(at::kShort));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::row_exp_only(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+          e_inv.data_ptr<int16_t>(),
+          M, K, x.stride(0), static_cast<int>(target_exp), stream),
+      "row_exp_only");
+  return e_inv;
+}
+
+void accumulate_ldexp_2d_cuda(
+    const at::Tensor& c_fp32,
+    const at::Tensor& ea,
+    at::Tensor& acc_fp32) {
+  c10::cuda::CUDAGuard device_guard(c_fp32.device());
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::accumulate_ldexp_2d(
+          c_fp32.data_ptr<float>(),
+          ea.data_ptr<int16_t>(),
+          acc_fp32.data_ptr<float>(),
+          c_fp32.size(0), c_fp32.size(1), stream),
+      "accumulate_ldexp_2d");
+}
+
+void epilogue_ldexp_2d_cuda(
+    const at::Tensor& c_fp32,
+    const at::Tensor& ea,
+    const std::optional<at::Tensor>& eb,
+    const std::optional<at::Tensor>& bias,
+    at::Tensor& out,
+    int64_t n_offset,
+    float alpha,
+    float beta,
+    int64_t eb_scalar = 0) {
+  TORCH_CHECK(c_fp32.is_cuda() && c_fp32.scalar_type() == at::kFloat && c_fp32.is_contiguous(),
+              "epilogue_ldexp_2d_cuda expects contiguous CUDA float32 c_fp32");
+  c10::cuda::CUDAGuard device_guard(c_fp32.device());
+  const int64_t M = c_fp32.size(0);
+  const int64_t Nc = c_fp32.size(1);
+  if (M == 0 || Nc == 0) return;
+
+  at::Tensor eb_contig;
+  const int16_t* eb_ptr = nullptr;
+  if (eb.has_value() && eb->defined()) {
+    eb_contig = eb->contiguous();
+    const int64_t eb_off = (eb_contig.size(0) > Nc) ? n_offset : 0;
+    eb_ptr = eb_contig.data_ptr<int16_t>() + eb_off;
+  }
+
+  const __nv_bfloat16* bias_ptr = nullptr;
+  int64_t bias_sm = 0, bias_sn = 0;
+  if (bias.has_value() && bias->defined() && beta != 0.0f) {
+    bias_ptr = reinterpret_cast<const __nv_bfloat16*>(bias->data_ptr());
+    if (bias->dim() == 0) {
+      bias_sm = 0;
+      bias_sn = 0;
+    } else if (bias->dim() == 1) {
+      bias_sm = 0;
+      bias_sn = (bias->size(0) == 1) ? 0 : bias->stride(0);
+    } else {
+      bias_sm = (bias->size(0) == 1) ? 0 : bias->stride(0);
+      bias_sn = (bias->size(1) == 1) ? 0 : bias->stride(1);
+    }
+    bias_ptr += n_offset * bias_sn;
+  }
+
+  __nv_bfloat16* out_ptr = reinterpret_cast<__nv_bfloat16*>(out.data_ptr()) + n_offset * out.stride(1);
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::epilogue_ldexp_2d(
+          c_fp32.data_ptr<float>(),
+          ea.data_ptr<int16_t>(),
+          eb_ptr,
+          bias_ptr,
+          bias_sm,
+          bias_sn,
+          out_ptr,
+          M, Nc, out.stride(0), out.stride(1),
+          alpha, beta, stream, static_cast<int>(eb_scalar)),
+      "epilogue_ldexp_2d");
+}
+
+void epilogue_ldexp_3d_cuda(
+    const at::Tensor& c_fp32,
+    const at::Tensor& ea,
+    int64_t ea_batch_stride,
+    const at::Tensor& eb,
+    int64_t eb_batch_stride,
+    const std::optional<at::Tensor>& bias,
+    at::Tensor& out,
+    int64_t b_offset,
+    int64_t n_offset,
+    float alpha,
+    float beta) {
+  TORCH_CHECK(c_fp32.is_cuda() && c_fp32.scalar_type() == at::kFloat && c_fp32.is_contiguous(),
+              "epilogue_ldexp_3d_cuda expects contiguous CUDA float32 c_fp32");
+  c10::cuda::CUDAGuard device_guard(c_fp32.device());
+  const int64_t Bc = c_fp32.size(0);
+  const int64_t M = c_fp32.size(1);
+  const int64_t Nc = c_fp32.size(2);
+  if (Bc == 0 || M == 0 || Nc == 0) return;
+
+  const int16_t* ea_ptr = ea.data_ptr<int16_t>() + b_offset * ea_batch_stride;
+  const int16_t* eb_ptr = eb.data_ptr<int16_t>() + b_offset * eb_batch_stride + n_offset;
+
+  const __nv_bfloat16* bias_ptr = nullptr;
+  int64_t bias_sb = 0, bias_sm = 0, bias_sn = 0;
+  if (bias.has_value() && bias->defined() && beta != 0.0f) {
+    bias_ptr = reinterpret_cast<const __nv_bfloat16*>(bias->data_ptr());
+    if (bias->dim() == 0) {
+      bias_sb = bias_sm = bias_sn = 0;
+    } else if (bias->dim() == 1) {
+      bias_sb = bias_sm = 0;
+      bias_sn = (bias->size(0) == 1) ? 0 : bias->stride(0);
+    } else if (bias->dim() == 2) {
+      bias_sb = 0;
+      bias_sm = (bias->size(0) == 1) ? 0 : bias->stride(0);
+      bias_sn = (bias->size(1) == 1) ? 0 : bias->stride(1);
+    } else {
+      bias_sb = (bias->size(0) == 1) ? 0 : bias->stride(0);
+      bias_sm = (bias->size(1) == 1) ? 0 : bias->stride(1);
+      bias_sn = (bias->size(2) == 1) ? 0 : bias->stride(2);
+    }
+    bias_ptr += b_offset * bias_sb + n_offset * bias_sn;
+  }
+
+  __nv_bfloat16* out_ptr =
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()) + b_offset * out.stride(0) + n_offset * out.stride(2);
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::epilogue_ldexp_3d(
+          c_fp32.data_ptr<float>(),
+          ea_ptr, ea_batch_stride,
+          eb_ptr, eb_batch_stride,
+          bias_ptr, bias_sb, bias_sm, bias_sn,
+          out_ptr,
+          Bc, M, Nc, out.stride(0), out.stride(1), out.stride(2), alpha, beta, stream),
+      "epilogue_ldexp_3d");
+}
+
+void bf16_skinny_gemm_cuda(
+    const at::Tensor& a,
+    const at::Tensor& w_nk,
+    const std::optional<at::Tensor>& bias,
+    at::Tensor& out,
+    float alpha,
+    float beta) {
+  c10::cuda::CUDAGuard device_guard(a.device());
+  const int64_t M = a.size(0);
+  const int64_t K = a.size(1);
+  const int64_t N = w_nk.size(0);
+  TORCH_CHECK(M >= 1 && M <= 32 && (K % 8 == 0),
+              "bf16_skinny_gemm_cuda requires 1 <= M <= 32 and K % 8 == 0");
+
+  const __nv_bfloat16* bias_ptr = nullptr;
+  int64_t bias_sm = 0, bias_sn = 0;
+  if (bias.has_value() && bias->defined() && beta != 0.0f) {
+    bias_ptr = reinterpret_cast<const __nv_bfloat16*>(bias->data_ptr());
+    if (bias->dim() == 0) {
+      bias_sm = bias_sn = 0;
+    } else if (bias->dim() == 1) {
+      bias_sm = 0;
+      bias_sn = (bias->size(0) == 1) ? 0 : bias->stride(0);
+    } else {
+      bias_sm = (bias->size(0) == 1) ? 0 : bias->stride(0);
+      bias_sn = (bias->size(1) == 1) ? 0 : bias->stride(1);
+    }
+  }
+
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::bf16_skinny_gemm(
+          reinterpret_cast<const __nv_bfloat16*>(a.data_ptr()), a.stride(0),
+          reinterpret_cast<const __nv_bfloat16*>(w_nk.data_ptr()), w_nk.stride(0),
+          bias_ptr, bias_sm, bias_sn,
+          reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), out.stride(0), out.stride(1),
+          M, N, K, alpha, beta, stream),
+      "bf16_skinny_gemm");
+}
+
+at::Tensor head_amax_cuda(const at::Tensor& x) {
+  TORCH_CHECK(x.is_cuda() && x.dim() == 4 &&
+                  (x.scalar_type() == at::kBFloat16 || x.scalar_type() == at::kHalf),
+              "head_amax_cuda expects 4D CUDA bf16 or fp16 tensor");
+  c10::cuda::CUDAGuard device_guard(x.device());
+  const int64_t B = x.size(0), H = x.size(1), S = x.size(2), D = x.size(3);
+  auto out = at::empty({B, H}, x.options().dtype(at::kFloat));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  cudaError_t err;
+  if (x.scalar_type() == at::kBFloat16) {
+    err = core::head_amax(
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+        out.data_ptr<float>(),
+        B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3), stream);
+  } else {
+    err = core::head_amax(
+        reinterpret_cast<const __half*>(x.data_ptr()),
+        out.data_ptr<float>(),
+        B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3), stream);
+  }
+  check_cuda(err, "head_amax");
+  return out;
+}
+
+at::Tensor head_scale_cast_cuda(const at::Tensor& x, const at::Tensor& exp_i32, at::ScalarType out_dtype) {
+  TORCH_CHECK(x.is_cuda() && x.dim() == 4 &&
+                  (x.scalar_type() == at::kBFloat16 || x.scalar_type() == at::kHalf),
+              "head_scale_cast_cuda expects 4D CUDA bf16 or fp16 tensor");
+  TORCH_CHECK(out_dtype == at::kBFloat16 || out_dtype == at::kHalf,
+              "head_scale_cast_cuda supports bf16 or fp16 output");
+  c10::cuda::CUDAGuard device_guard(x.device());
+  const int64_t B = x.size(0), H = x.size(1), S = x.size(2), D = x.size(3);
+  auto e = exp_i32.to(x.device(), at::kInt).expand({B, H}).contiguous();
+  auto out = at::empty({B, H, S, D}, x.options().dtype(out_dtype));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  cudaError_t err;
+  if (x.scalar_type() == at::kBFloat16 && out_dtype == at::kHalf) {
+    err = core::head_scale_cast(
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), e.data_ptr<int32_t>(),
+        reinterpret_cast<__half*>(out.data_ptr()),
+        B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3), stream);
+  } else if (x.scalar_type() == at::kHalf && out_dtype == at::kBFloat16) {
+    err = core::head_scale_cast(
+        reinterpret_cast<const __half*>(x.data_ptr()), e.data_ptr<int32_t>(),
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3), stream);
+  } else if (x.scalar_type() == at::kHalf && out_dtype == at::kHalf) {
+    err = core::head_scale_cast(
+        reinterpret_cast<const __half*>(x.data_ptr()), e.data_ptr<int32_t>(),
+        reinterpret_cast<__half*>(out.data_ptr()),
+        B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3), stream);
+  } else {
+    err = core::head_scale_cast(
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), e.data_ptr<int32_t>(),
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3), stream);
+  }
+  check_cuda(err, "head_scale_cast");
+  return out;
+}
+
+void sdpa_check_sticky_cuda(
+    const at::Tensor& amax_q,
+    const at::Tensor& amax_k,
+    const at::Tensor& eq,
+    const at::Tensor& ek,
+    at::Tensor& sticky_flag,
+    int64_t limit) {
+  c10::cuda::CUDAGuard device_guard(amax_q.device());
+  auto aq = amax_q.contiguous();
+  auto ak = amax_k.contiguous();
+  auto q_e = eq.to(at::kInt).contiguous();
+  auto k_e = ek.to(at::kInt).contiguous();
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::sdpa_check_sticky(
+          aq.data_ptr<float>(), ak.data_ptr<float>(),
+          q_e.data_ptr<int32_t>(), k_e.data_ptr<int32_t>(),
+          sticky_flag.data_ptr<int32_t>(), aq.numel(), static_cast<int32_t>(limit), stream),
+      "sdpa_check_sticky");
+}
 
 // ============================================================================
 // Runtime configuration & lock-free statistics
@@ -161,9 +547,6 @@ struct EphemeralEntry {
 
 class WeightAndRowCache {
  public:
-  // Resolve canonical physical layout for a 2D tensor whose storage is contiguous along one axis.
-  // Returns true if canonicalized; `is_transposed` is true iff the input tensor is col-major
-  // (so its physical layout is t.t(), i.e., rows=t.size(1), cols=t.size(0)).
   static bool canonical_2d(const at::Tensor& t, CacheKey& key, at::Tensor& phys_view, bool& is_transposed) {
     if (t.dim() != 2 || !t.is_cuda() || t.scalar_type() != at::kBFloat16 || !t.has_storage()) {
       return false;
@@ -189,11 +572,6 @@ class WeightAndRowCache {
     return false;
   }
 
-  // Lookup existing weight cache entry (does NOT quantize on miss, only checks validity/invalidation).
-  // Returns:
-  //   status = 1: HIT (valid entry returned)
-  //   status = 0: MISS (not cached)
-  //   status = -1: INVALIDATED (was cached, version changed; slot kept for immediate refresh)
   int lookup_weight(const CacheKey& key, uint32_t cur_ver, at::Tensor& w16_out, at::Tensor& ew_out) {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = weight_map_.find(key);
@@ -214,8 +592,6 @@ class WeightAndRowCache {
     return 1;
   }
 
-  // Try to admit or refresh a weight into the static admission cache.
-  // Never evicts live entries (no LRU thrashing!); reclaims expired weak refs first.
   void maybe_store_weight(
       const CacheKey& key,
       const at::Tensor& phys_view,
@@ -249,12 +625,11 @@ class WeightAndRowCache {
       }
     }
 
-    // Reclaim any expired entries first so freed tensors release budget cleanly.
     prune_expired_locked(key.device);
 
     size_t budget = get_budget_bytes_locked(key.device, cfg_mb);
     if (used_bytes_[key.device] + entry_bytes > budget) {
-      return;  // Static admission: once budget is full, keep admitted hot weights without thrashing.
+      return;
     }
 
     weight_map_.insert_or_assign(
@@ -262,7 +637,6 @@ class WeightAndRowCache {
     used_bytes_[key.device] += entry_bytes;
   }
 
-  // Ephemeral row cache for sibling layers (Q/K/V, gate/up) sharing the exact same input X.
   bool lookup_ephemeral(const CacheKey& key, uint32_t cur_ver, at::Tensor& q16_out, at::Tensor& e_out) {
     std::lock_guard<std::mutex> lock(mu_);
     for (auto it = ephemeral_.begin(); it != ephemeral_.end();) {
@@ -296,7 +670,6 @@ class WeightAndRowCache {
     if (b > kMaxEphemeralBytes) return;
 
     std::lock_guard<std::mutex> lock(mu_);
-    // Evict expired first
     for (auto it = ephemeral_.begin(); it != ephemeral_.end();) {
       if (it->storage_weak.expired() || it->key == key) {
         ephemeral_bytes_ -= std::min(ephemeral_bytes_, it->bytes);
@@ -371,7 +744,6 @@ class WeightAndRowCache {
     auto it = auto_budget_bytes_.find(device);
     if (it != auto_budget_bytes_.end()) return it->second;
 
-    // Auto budget: use up to 25% of total VRAM, bounded by (free_vram - 2 GiB safety headroom).
     c10::cuda::CUDAGuard g(device);
     size_t free_b = 0, total_b = 0;
     size_t budget = 512ULL * 1024ULL * 1024ULL;
@@ -397,47 +769,6 @@ WeightAndRowCache g_cache;
 // ============================================================================
 // Direct cuBLAS FP16 x FP16 -> FP32 GEMM helpers (with N-chunking & M-chunking)
 // ============================================================================
-
-void cublas_gemm_16f_to_32f(
-    cublasHandle_t handle,
-    bool b_is_row_major,
-    bool a_is_row_major,
-    int64_t M,
-    int64_t N,
-    int64_t K,
-    const __half* b_ptr,
-    int64_t ldb,
-    const __half* a_ptr,
-    int64_t lda,
-    float* c_ptr,
-    int64_t ldc) {
-  const float one = 1.0f;
-  const float zero = 0.0f;
-  // Row-major C(M,N) = A(M,K) @ B(K,N)  <=>  Col-major C^T(N,M) = B^T(N,K) @ A^T(K,M)
-  cublasOperation_t opA = b_is_row_major ? CUBLAS_OP_N : CUBLAS_OP_T;
-  cublasOperation_t opB = a_is_row_major ? CUBLAS_OP_N : CUBLAS_OP_T;
-  cublasStatus_t st = cublasGemmEx(
-      handle,
-      opA,
-      opB,
-      static_cast<int>(N),
-      static_cast<int>(M),
-      static_cast<int>(K),
-      &one,
-      b_ptr,
-      CUDA_R_16F,
-      static_cast<int>(ldb),
-      a_ptr,
-      CUDA_R_16F,
-      static_cast<int>(lda),
-      &zero,
-      c_ptr,
-      CUDA_R_32F,
-      static_cast<int>(ldc),
-      CUBLAS_COMPUTE_32F,
-      CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-  TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS, "volta_bf16: cublasGemmEx failed with status ", static_cast<int>(st));
-}
 
 void run_chunked_2d_gemm_and_epilogue(
     const at::Tensor& a16,
@@ -495,9 +826,11 @@ void run_chunked_2d_gemm_and_epilogue(
       const int64_t nc = std::min<int64_t>(n_chunk, N - n0);
       const __half* b_slice = b_is_row_major ? (b_base + n0) : (b_base + n0 * ldb);
       at::Tensor c_buf = scratch.view({-1}).narrow(0, 0, mc * nc).view({mc, nc});
-      cublas_gemm_16f_to_32f(
-          handle, b_is_row_major, a_is_row_major,
-          mc, nc, K, b_slice, ldb, a_slice, lda, c_buf.data_ptr<float>(), nc);
+      check_cublas(
+          core::cublas_gemm_16f_to_32f(
+              handle, b_is_row_major, a_is_row_major,
+              mc, nc, K, b_slice, ldb, a_slice, lda, c_buf.data_ptr<float>(), nc),
+          "cublasGemmEx");
       epilogue_ldexp_2d_cuda(c_buf, ea_slice, eb, bias_m, out_m, n0, alpha, beta);
     }
   }
@@ -524,7 +857,6 @@ void bf16_gemm_2d_impl(
   const int64_t K = mat1.size(1);
   const int64_t N = mat2.size(1);
 
-  // Handle aliasing between out and mat1/mat2/self (with mismatched strides) safely.
   bool need_tmp_out = storage_aliases(out, mat1) || storage_aliases(out, mat2);
   if (!need_tmp_out && self_opt.has_value() && self_opt->defined() && beta != 0.0f &&
       storage_aliases(out, *self_opt)) {
@@ -535,22 +867,17 @@ void bf16_gemm_2d_impl(
   }
   at::Tensor target_out = need_tmp_out ? at::empty({M, N}, out.options()) : out;
 
-  // 1. Small-M (2 <= M <= skinny_max_m) zero-quantization BF16 x BF16 FP32-FMA kernel
-  //    when mat2 is W.t() (row-major W of shape (N, K)) and K%8==0, aligned.
   const int64_t skinny_max = g_skinny_max_m.load(std::memory_order_relaxed);
   if (M >= 2 && M <= skinny_max && N >= 64 && K >= 64 && (K % 8 == 0) &&
       mat1.stride(1) == 1 && (mat1.stride(0) % 8 == 0) &&
       mat2.stride(0) == 1 && (mat2.stride(1) % 8 == 0) &&
-      (reinterpret_cast<uintptr_t>(mat1.data_ptr()) & 15u) == 0u &&
-      (reinterpret_cast<uintptr_t>(mat2.data_ptr()) & 15u) == 0u) {
+      core::is_aligned16(mat1.data_ptr()) && core::is_aligned16(mat2.data_ptr())) {
     g_stats.gemm_skinny_fma_calls.fetch_add(1, std::memory_order_relaxed);
     bf16_skinny_gemm_cuda(mat1, mat2.t(), self_opt, target_out, alpha, beta);
     if (need_tmp_out) out.copy_(target_out);
     return;
   }
 
-  // 2. Ultra-narrow dimensions (e.g. LoRA r <= 64 where N or K < narrow, or small M on small layers):
-  //    FP32 SGEMM is faster & exact. Large-weight layers (N, K >= 256) at M >= 9 benefit from Tensor Cores!
   const int64_t narrow = g_narrow_dim.load(std::memory_order_relaxed);
   if (std::min(N, K) < narrow || (M < narrow && std::min(N, K) < 256)) {
     g_stats.gemm_fp32_narrow_calls.fetch_add(1, std::memory_order_relaxed);
@@ -570,7 +897,6 @@ void bf16_gemm_2d_impl(
 
   const bool capturing = is_stream_capturing();
 
-  // 3. Check static admission weight cache for mat2 (forward X @ W^T and backward dX = dY @ W!)
   CacheKey key2;
   at::Tensor phys2;
   bool mat2_transposed = false;
@@ -584,7 +910,7 @@ void bf16_gemm_2d_impl(
     hit2 = g_cache.lookup_weight(key2, ver2, w16, ew);
   }
 
-  // Case 3A: mat2 is W.t() (col-major (K, N), physical (N, K)) — standard F.linear forward!
+  // Case 3A: mat2 is W.t() (col-major (K, N), physical (N, K))
   if (mat2_cacheable && mat2_transposed) {
     const int64_t chunk_bytes = std::max<int64_t>(16, g_chunk_mb.load(std::memory_order_relaxed)) * 1024LL * 1024LL;
     const bool stream_uncached_w =
@@ -592,8 +918,6 @@ void bf16_gemm_2d_impl(
         !g_cache.will_fit(key2.device, phys2.nbytes());
 
     if (stream_uncached_w) {
-      // Streaming N-chunked quantization for giant uncached projections (e.g. lm_head 1.02 GiB on 16GB V100):
-      // bounds BOTH w16 chunk AND FP32 scratch to <= chunk_bytes each!
       g_stats.cache_misses.fetch_add(1, std::memory_order_relaxed);
       g_stats.gemm_tc_calls.fetch_add(1, std::memory_order_relaxed);
       g_stats.n_chunked_calls.fetch_add(1, std::memory_order_relaxed);
@@ -644,9 +968,11 @@ void bf16_gemm_2d_impl(
               self_opt->size(0) == M && (m0 != 0 || mc != M)) {
             bias_m = self_opt->narrow(0, m0, mc);
           }
-          cublas_gemm_16f_to_32f(
-              handle, false, true, mc, nc, K, b_ptr, ldb, a_base + m0 * lda, lda,
-              c_buf.data_ptr<float>(), nc);
+          check_cublas(
+              core::cublas_gemm_16f_to_32f(
+                  handle, false, true, mc, nc, K, b_ptr, ldb, a_base + m0 * lda, lda,
+                  c_buf.data_ptr<float>(), nc),
+              "cublasGemmEx");
           epilogue_ldexp_2d_cuda(c_buf, ea_slice, ew_c, bias_m, out_m, n0, alpha, beta);
         }
       }
@@ -662,7 +988,6 @@ void bf16_gemm_2d_impl(
       g_cache.maybe_store_weight(key2, phys2, ver2, w16, ew, hit2 == -1, capturing);
     }
 
-    // Optional Turing sm_75 fused GEMM (skips A quantization + FP32 scratch completely!)
     const int64_t mode = g_gemm_mode.load(std::memory_order_relaxed);
     if (mode != 1 && sm75_fused_gemm_available(mat1, w16, target_out, self_opt, alpha, beta)) {
       g_stats.gemm_sm75_fused_calls.fetch_add(1, std::memory_order_relaxed);
@@ -672,7 +997,6 @@ void bf16_gemm_2d_impl(
       return;
     }
 
-    // Quantize mat1 (with ephemeral row cache so Q/K/V and gate/up share x16!)
     at::Tensor a16, ea;
     CacheKey key1;
     at::Tensor phys1;
@@ -689,21 +1013,17 @@ void bf16_gemm_2d_impl(
     }
 
     g_stats.gemm_tc_calls.fetch_add(1, std::memory_order_relaxed);
-    // w16 is (N, K) row-major -> represents col-major B(K, N) with b_is_row_major=false, ldb=K
     run_chunked_2d_gemm_and_epilogue(
         a16, true, ea, w16, false, ew, self_opt, target_out, M, N, K, alpha, beta);
     if (need_tmp_out) out.copy_(target_out);
     return;
   }
 
-  // Case 3B: Contraction-axis exponent folding!
-  //   mat2 is row-major W(K, N) and ALREADY HIT in weight cache as (w16(K, N), ew(K,))!
-  //   (This is the exact pattern of backward `dX = dY @ W` where forward cached W!)
+  // Case 3B: Contraction-axis exponent folding for cached row-major mat2
   if (mat2_cacheable && !mat2_transposed && hit2 == 1) {
     g_stats.cache_hits.fetch_add(1, std::memory_order_relaxed);
     g_stats.cache_folded_hits.fetch_add(1, std::memory_order_relaxed);
     g_stats.gemm_tc_calls.fetch_add(1, std::memory_order_relaxed);
-    // Fold ew[k] directly into mat1[m, k] and reuse cached w16(K, N) with ZERO W re-quantization!
     auto [a16, ea] = quantize_rows_folded_cuda(mat1, ew, kTargetExp);
     run_chunked_2d_gemm_and_epilogue(
         a16, true, ea, w16, true, std::nullopt, self_opt, target_out, M, N, K, alpha, beta);
@@ -711,7 +1031,7 @@ void bf16_gemm_2d_impl(
     return;
   }
 
-  // Case 3C: Check if mat1 is a cached weight!
+  // Case 3C: mat1 is a cached weight
   CacheKey key1;
   at::Tensor phys1;
   bool mat1_transposed = false;
@@ -725,16 +1045,12 @@ void bf16_gemm_2d_impl(
       g_stats.cache_hits.fetch_add(1, std::memory_order_relaxed);
       g_stats.gemm_tc_calls.fetch_add(1, std::memory_order_relaxed);
       if (!mat1_transposed) {
-        // mat1 is (M, K) cached along M -> standard quantize mat2 along columns (N)
         auto [b16, eb] = quantize_cols_cuda(mat2, kTargetExp, std::nullopt);
         run_chunked_2d_gemm_and_epilogue(
             w1_16, true, ew1, b16, true, eb, self_opt, target_out, M, N, K, alpha, beta);
       } else {
-        // mat1 is W^T (M, K) where physical W is (K, M) cached along K (contraction axis!)
-        // Fold ew1[k] into mat2's rows (k) while quantizing mat2 along columns (n)!
         g_stats.cache_folded_hits.fetch_add(1, std::memory_order_relaxed);
         auto [b16, eb] = quantize_cols_cuda(mat2, kTargetExp, ew1);
-        // Zero ea needed since ew1 was folded into b16!
         auto ea_zero = at::zeros({M}, out.options().dtype(at::kShort));
         run_chunked_2d_gemm_and_epilogue(
             w1_16, false, ea_zero, b16, true, eb, self_opt, target_out, M, N, K, alpha, beta);
@@ -744,9 +1060,7 @@ void bf16_gemm_2d_impl(
     }
   }
 
-  // Case 3D: General uncached 2D GEMM (e.g., dW = dY^T @ X, or uncached dX = dY @ W).
-  // Streaming K-chunked path when row-major mat2 (e.g. lm_head.weight in backward dX = dY @ W)
-  // exceeds chunk_bytes so we never allocate a 1+ GiB quantized weight buffer!
+  // Case 3D: General uncached 2D GEMM (with streaming K-chunking for giant row-major mat2)
   const int64_t chunk_bytes_3d = std::max<int64_t>(16, g_chunk_mb.load(std::memory_order_relaxed)) * 1024LL * 1024LL;
   if (mat2.stride(1) == 1 && static_cast<int64_t>(mat2.nbytes()) > chunk_bytes_3d &&
       M * N * static_cast<int64_t>(sizeof(float)) <= chunk_bytes_3d) {
@@ -762,11 +1076,13 @@ void bf16_gemm_2d_impl(
       const int64_t kc = std::min<int64_t>(k_chunk, K - k0);
       auto [w16_c, ew_c] = quantize_rows_cuda(mat2.narrow(0, k0, kc), kTargetExp);
       auto [a16_c, ea_c] = quantize_rows_folded_cuda(mat1.narrow(1, k0, kc), ew_c, kTargetExp);
-      cublas_gemm_16f_to_32f(
-          handle, true, true, M, N, kc,
-          reinterpret_cast<const __half*>(w16_c.data_ptr()), w16_c.stride(0),
-          reinterpret_cast<const __half*>(a16_c.data_ptr()), a16_c.stride(0),
-          c_tmp.data_ptr<float>(), N);
+      check_cublas(
+          core::cublas_gemm_16f_to_32f(
+              handle, true, true, M, N, kc,
+              reinterpret_cast<const __half*>(w16_c.data_ptr()), w16_c.stride(0),
+              reinterpret_cast<const __half*>(a16_c.data_ptr()), a16_c.stride(0),
+              c_tmp.data_ptr<float>(), N),
+          "cublasGemmEx");
       accumulate_ldexp_2d_cuda(c_tmp, ea_c, acc_fp32);
     }
     auto ea_zero = at::zeros({M}, target_out.options().dtype(at::kShort));
@@ -777,12 +1093,9 @@ void bf16_gemm_2d_impl(
 
   g_stats.gemm_tc_calls.fetch_add(1, std::memory_order_relaxed);
 
-  // Quantize mat1 along K (rows of mat1):
   at::Tensor a16, ea;
   bool a_row_major = true;
   if (mat1.stride(0) == 1 && mat1.stride(1) >= M) {
-    // mat1 is col-major (dY^T where dY is (K, M) row-major): quantize dY along its columns (M)
-    // WITHOUT calling .t().contiguous()! Result is (K, M) fp16 -> col-major (M, K)!
     std::tie(a16, ea) = quantize_cols_cuda(mat1.t(), kTargetExp, std::nullopt);
     a_row_major = false;
   } else {
@@ -799,15 +1112,12 @@ void bf16_gemm_2d_impl(
     a_row_major = true;
   }
 
-  // Quantize mat2 along K (columns of mat2):
   at::Tensor b16, eb;
   bool b_row_major = true;
   if (mat2.stride(0) == 1 && mat2.stride(1) >= K) {
-    // mat2 is col-major (transpose of (N, K)): quantize rows of (N, K) directly!
     std::tie(b16, eb) = quantize_rows_cuda(mat2.t(), kTargetExp);
     b_row_major = false;
   } else {
-    // mat2 is row-major (K, N): quantize columns directly without .t().contiguous()!
     std::tie(b16, eb) = quantize_cols_cuda(mat2, kTargetExp, std::nullopt);
     b_row_major = true;
   }
@@ -844,7 +1154,6 @@ void bf16_bmm_3d_impl(
   }
   at::Tensor target_out = need_tmp_out ? at::empty({B, M, N}, out.options()) : out;
 
-  // Narrow-dim check for 3D BMM: allow attention K >= 32 (e.g. head_dim=64) when total FLOPs are high!
   const int64_t min_mnk = std::min({M, N, K});
   if (min_mnk < 32 || (min_mnk < 64 && B * M * N * K < 32LL * 1024LL * 1024LL)) {
     g_stats.gemm_fp32_narrow_calls.fetch_add(1, std::memory_order_relaxed);
@@ -864,7 +1173,6 @@ void bf16_bmm_3d_impl(
 
   g_stats.bmm_tc_calls.fetch_add(1, std::memory_order_relaxed);
 
-  // Batch-stride-0 broadcast awareness for batch1: quantize 1 slice instead of B slices!
   at::Tensor a16, ea;
   int64_t strideA = M * K;
   int64_t ea_sb = M;
@@ -876,11 +1184,10 @@ void bf16_bmm_3d_impl(
     std::tie(a16, ea) = quantize_rows_3d_cuda(batch1, kTargetExp);
   }
 
-  // Batch-stride-0 broadcast awareness for batch2 (quantized as transposed (B, N, K) along K):
   at::Tensor b16, eb;
   int64_t strideB = N * K;
   int64_t eb_sb = N;
-  auto b2_t = batch2.transpose(1, 2);  // (B, N, K)
+  auto b2_t = batch2.transpose(1, 2);
   if (B > 1 && b2_t.stride(0) == 0) {
     std::tie(b16, eb) = quantize_rows_cuda(b2_t.select(0, 0), kTargetExp);
     strideB = 0;
@@ -893,7 +1200,6 @@ void bf16_bmm_3d_impl(
   const int64_t chunk_bytes = std::max<int64_t>(16, g_chunk_mb.load(std::memory_order_relaxed)) * 1024LL * 1024LL;
   const int64_t max_elems = chunk_bytes / static_cast<int64_t>(sizeof(float));
 
-  // Chunk along batch B (and along N if a single batch exceeds chunk_bytes)
   int64_t n_chunk = N;
   int64_t b_chunk = B;
   if (B * M * N > max_elems) {
@@ -918,35 +1224,34 @@ void bf16_bmm_3d_impl(
     const __half* a_b = a_base + b0 * strideA;
     for (int64_t n0 = 0; n0 < N; n0 += n_chunk) {
       const int64_t nc = std::min<int64_t>(n_chunk, N - n0);
-      // b16 has shape (B, N, K) row-major -> slice n0 is offset n0 * K within each batch
       const __half* b_bn = b_base + b0 * strideB + n0 * K;
       at::Tensor c_buf = scratch.view({-1}).narrow(0, 0, bc * M * nc).view({bc, M, nc});
-      cublasStatus_t st = cublasGemmStridedBatchedEx(
-          handle,
-          CUBLAS_OP_T,
-          CUBLAS_OP_N,
-          static_cast<int>(nc),
-          static_cast<int>(M),
-          static_cast<int>(K),
-          &one,
-          b_bn,
-          CUDA_R_16F,
-          static_cast<int>(K),
-          strideB,
-          a_b,
-          CUDA_R_16F,
-          static_cast<int>(K),
-          strideA,
-          &zero,
-          c_buf.data_ptr<float>(),
-          CUDA_R_32F,
-          static_cast<int>(nc),
-          M * nc,
-          static_cast<int>(bc),
-          CUBLAS_COMPUTE_32F,
-          CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-      TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS,
-                  "volta_bf16: cublasGemmStridedBatchedEx failed with status ", static_cast<int>(st));
+      check_cublas(
+          cublasGemmStridedBatchedEx(
+              handle,
+              CUBLAS_OP_T,
+              CUBLAS_OP_N,
+              static_cast<int>(nc),
+              static_cast<int>(M),
+              static_cast<int>(K),
+              &one,
+              b_bn,
+              CUDA_R_16F,
+              static_cast<int>(K),
+              strideB,
+              a_b,
+              CUDA_R_16F,
+              static_cast<int>(K),
+              strideA,
+              &zero,
+              c_buf.data_ptr<float>(),
+              CUDA_R_32F,
+              static_cast<int>(nc),
+              M * nc,
+              static_cast<int>(bc),
+              CUBLAS_COMPUTE_32F,
+              CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+          "cublasGemmStridedBatchedEx");
       epilogue_ldexp_3d_cuda(c_buf, ea, ea_sb, eb, eb_sb, self_opt, target_out, b0, n0, alpha, beta);
     }
   }
@@ -1175,7 +1480,7 @@ at::Tensor& aten_baddbmm_out_cuda(
 }
 
 // ============================================================================
-// Custom op wrappers (CUDA + Meta fake impls for torch.compile)
+// Custom op CUDA implementations (including M1A pack/audit/unpack ops)
 // ============================================================================
 
 at::Tensor op_epilogue_ldexp_cuda(
@@ -1184,11 +1489,12 @@ at::Tensor op_epilogue_ldexp_cuda(
     const std::optional<at::Tensor>& eb,
     const std::optional<at::Tensor>& bias,
     double alpha,
-    double beta) {
+    double beta,
+    int64_t eb_scalar) {
   c10::cuda::CUDAGuard device_guard(c_fp32.device());
   auto out = at::empty({c_fp32.size(0), c_fp32.size(1)}, c_fp32.options().dtype(at::kBFloat16));
   epilogue_ldexp_2d_cuda(c_fp32.contiguous(), ea.contiguous(), eb, bias, out, 0,
-                         static_cast<float>(alpha), static_cast<float>(beta));
+                         static_cast<float>(alpha), static_cast<float>(beta), eb_scalar);
   return out;
 }
 
@@ -1202,7 +1508,154 @@ void op_sdpa_check_sticky_cuda(
   sdpa_check_sticky_cuda(amax_q, amax_k, eq, ek, sticky_flag, limit);
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> op_pack_tensor_audit_cuda(
+    const at::Tensor& x, int64_t target_exp) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16,
+              "pack_tensor_audit expects CUDA bfloat16 tensor");
+  c10::cuda::CUDAGuard device_guard(x.device());
+  auto xc = x.contiguous();
+  auto y = at::empty(xc.sizes(), xc.options().dtype(at::kHalf));
+  auto exp_i16 = at::empty({1}, xc.options().dtype(at::kShort));
+  auto loss_count = at::empty({1}, xc.options().dtype(at::kLong));
+  auto max_bits_ws = at::empty({1}, xc.options().dtype(at::kInt));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::pack_tensor_bf16_to_fp16_audit(
+          reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
+          reinterpret_cast<__half*>(y.data_ptr()),
+          exp_i16.data_ptr<int16_t>(),
+          reinterpret_cast<uint64_t*>(loss_count.data_ptr<int64_t>()),
+          reinterpret_cast<uint32_t*>(max_bits_ws.data_ptr<int32_t>()),
+          xc.numel(), static_cast<int>(target_exp), stream),
+      "pack_tensor_audit");
+  return {y, exp_i16, loss_count};
+}
+
+std::tuple<at::Tensor, at::Tensor> op_pack_tensor_inplace_audit_cuda(
+    at::Tensor x_buf, int64_t target_exp) {
+  TORCH_CHECK(x_buf.is_cuda() && x_buf.is_contiguous() &&
+                  (x_buf.scalar_type() == at::kBFloat16 ||
+                   x_buf.scalar_type() == at::kUInt16 ||
+                   x_buf.scalar_type() == at::kShort),
+              "pack_tensor_inplace_audit expects contiguous 2-byte CUDA bfloat16/uint16/int16 tensor");
+  c10::cuda::CUDAGuard device_guard(x_buf.device());
+  auto exp_i16 = at::empty({1}, x_buf.options().dtype(at::kShort));
+  auto loss_count = at::empty({1}, x_buf.options().dtype(at::kLong));
+  auto max_bits_ws = at::empty({1}, x_buf.options().dtype(at::kInt));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::pack_tensor_bf16_to_fp16_audit(
+          reinterpret_cast<const __nv_bfloat16*>(x_buf.data_ptr()),
+          reinterpret_cast<__half*>(x_buf.data_ptr()),
+          exp_i16.data_ptr<int16_t>(),
+          reinterpret_cast<uint64_t*>(loss_count.data_ptr<int64_t>()),
+          reinterpret_cast<uint32_t*>(max_bits_ws.data_ptr<int32_t>()),
+          x_buf.numel(), static_cast<int>(target_exp), stream),
+      "pack_tensor_inplace_audit");
+  return {exp_i16, loss_count};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> op_pack_rows_audit_cuda(
+    const at::Tensor& x, int64_t target_exp) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2,
+              "pack_rows_audit expects 2D CUDA bfloat16 tensor");
+  c10::cuda::CUDAGuard device_guard(x.device());
+  const int64_t R = x.size(0);
+  const int64_t K = x.size(1);
+  auto y = at::empty({R, K}, x.options().dtype(at::kHalf));
+  auto e_inv = at::empty({R}, x.options().dtype(at::kShort));
+  auto loss_count = at::empty({1}, x.options().dtype(at::kLong));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::pack_rows_bf16_to_fp16_audit(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+          reinterpret_cast<__half*>(y.data_ptr()),
+          e_inv.data_ptr<int16_t>(),
+          reinterpret_cast<uint64_t*>(loss_count.data_ptr<int64_t>()),
+          R, K, x.stride(0), x.stride(1), K, static_cast<int>(target_exp), stream),
+      "pack_rows_audit");
+  return {y, e_inv, loss_count};
+}
+
+std::tuple<at::Tensor, at::Tensor> op_pack_rows_inplace_audit_cuda(
+    at::Tensor x_buf, int64_t target_exp) {
+  TORCH_CHECK(x_buf.is_cuda() && x_buf.dim() == 2 &&
+                  x_buf.stride(1) == 1 && x_buf.stride(0) >= x_buf.size(1) &&
+                  (x_buf.scalar_type() == at::kBFloat16 ||
+                   x_buf.scalar_type() == at::kUInt16 ||
+                   x_buf.scalar_type() == at::kShort),
+              "pack_rows_inplace_audit expects row-major 2D 2-byte CUDA tensor");
+  c10::cuda::CUDAGuard device_guard(x_buf.device());
+  const int64_t R = x_buf.size(0);
+  const int64_t K = x_buf.size(1);
+  auto e_inv = at::empty({R}, x_buf.options().dtype(at::kShort));
+  auto loss_count = at::empty({1}, x_buf.options().dtype(at::kLong));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::pack_rows_bf16_to_fp16_audit(
+          reinterpret_cast<const __nv_bfloat16*>(x_buf.data_ptr()),
+          reinterpret_cast<__half*>(x_buf.data_ptr()),
+          e_inv.data_ptr<int16_t>(),
+          reinterpret_cast<uint64_t*>(loss_count.data_ptr<int64_t>()),
+          R, K, x_buf.stride(0), 1, x_buf.stride(0), static_cast<int>(target_exp), stream),
+      "pack_rows_inplace_audit");
+  return {e_inv, loss_count};
+}
+
+at::Tensor op_unpack_fp16_embedding_cuda(
+    const at::Tensor& w16,
+    const at::Tensor& exp_i16,
+    const at::Tensor& indices,
+    int64_t padding_idx) {
+  TORCH_CHECK(w16.is_cuda() && w16.scalar_type() == at::kHalf && w16.dim() == 2,
+              "unpack_fp16_embedding expects 2D CUDA float16 w16");
+  TORCH_CHECK(exp_i16.is_cuda() && exp_i16.scalar_type() == at::kShort,
+              "unpack_fp16_embedding expects CUDA int16 exp_i16");
+  TORCH_CHECK(indices.is_cuda() &&
+                  (indices.scalar_type() == at::kInt || indices.scalar_type() == at::kLong),
+              "unpack_fp16_embedding expects CUDA int32 or int64 indices");
+  c10::cuda::CUDAGuard device_guard(w16.device());
+  const int64_t V = w16.size(0);
+  const int64_t H = w16.size(1);
+  TORCH_CHECK(exp_i16.numel() == 1 || exp_i16.numel() == V,
+              "unpack_fp16_embedding: exp_i16 numel must be 1 or vocab_size");
+
+  auto w_use = (w16.stride(1) == 1) ? w16 : w16.contiguous();
+  auto e_use = exp_i16.contiguous();
+  auto idx_use = indices.contiguous();
+
+  std::vector<int64_t> out_sizes(indices.sizes().begin(), indices.sizes().end());
+  out_sizes.push_back(H);
+  auto out = at::empty(out_sizes, w16.options().dtype(at::kBFloat16));
+  const int64_t num_indices = idx_use.numel();
+  if (num_indices == 0 || H == 0) return out;
+
+  const bool per_row_exp = (e_use.numel() > 1);
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  cudaError_t err;
+  if (idx_use.scalar_type() == at::kInt) {
+    err = core::unpack_fp16_embedding_rows_i32(
+        reinterpret_cast<const __half*>(w_use.data_ptr()),
+        e_use.data_ptr<int16_t>(),
+        idx_use.data_ptr<int32_t>(),
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        num_indices, V, H, w_use.stride(0), H, per_row_exp, padding_idx, stream);
+  } else {
+    err = core::unpack_fp16_embedding_rows_i64(
+        reinterpret_cast<const __half*>(w_use.data_ptr()),
+        e_use.data_ptr<int16_t>(),
+        idx_use.data_ptr<int64_t>(),
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        num_indices, V, H, w_use.stride(0), H, per_row_exp, padding_idx, stream);
+  }
+  check_cuda(err, "unpack_fp16_embedding");
+  return out;
+}
+
+// ============================================================================
 // Meta (FakeTensor) implementations
+// ============================================================================
+
 std::tuple<at::Tensor, at::Tensor> op_quantize_rows_meta(const at::Tensor& x, int64_t) {
   return {at::empty({x.size(0), x.size(1)}, x.options().dtype(at::kHalf)),
           at::empty({x.size(0)}, x.options().dtype(at::kShort))};
@@ -1226,7 +1679,8 @@ at::Tensor op_epilogue_ldexp_meta(
     const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&,
     double,
-    double) {
+    double,
+    int64_t) {
   return at::empty({c_fp32.size(0), c_fp32.size(1)}, c_fp32.options().dtype(at::kBFloat16));
 }
 
@@ -1241,6 +1695,35 @@ at::Tensor op_head_scale_cast_meta(const at::Tensor& x, const at::Tensor&, at::S
 void op_sdpa_check_sticky_meta(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor, int64_t) {}
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> op_pack_tensor_audit_meta(const at::Tensor& x, int64_t) {
+  return {at::empty(x.sizes(), x.options().dtype(at::kHalf)),
+          at::empty({1}, x.options().dtype(at::kShort)),
+          at::empty({1}, x.options().dtype(at::kLong))};
+}
+
+std::tuple<at::Tensor, at::Tensor> op_pack_tensor_inplace_audit_meta(at::Tensor x_buf, int64_t) {
+  return {at::empty({1}, x_buf.options().dtype(at::kShort)),
+          at::empty({1}, x_buf.options().dtype(at::kLong))};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> op_pack_rows_audit_meta(const at::Tensor& x, int64_t) {
+  return {at::empty({x.size(0), x.size(1)}, x.options().dtype(at::kHalf)),
+          at::empty({x.size(0)}, x.options().dtype(at::kShort)),
+          at::empty({1}, x.options().dtype(at::kLong))};
+}
+
+std::tuple<at::Tensor, at::Tensor> op_pack_rows_inplace_audit_meta(at::Tensor x_buf, int64_t) {
+  return {at::empty({x_buf.size(0)}, x_buf.options().dtype(at::kShort)),
+          at::empty({1}, x_buf.options().dtype(at::kLong))};
+}
+
+at::Tensor op_unpack_fp16_embedding_meta(
+    const at::Tensor& w16, const at::Tensor&, const at::Tensor& indices, int64_t) {
+  std::vector<int64_t> out_sizes(indices.sizes().begin(), indices.sizes().end());
+  out_sizes.push_back(w16.size(1));
+  return at::empty(out_sizes, w16.options().dtype(at::kBFloat16));
+}
+
 }  // namespace
 }  // namespace volta_bf16
 
@@ -1252,10 +1735,15 @@ TORCH_LIBRARY(volta_bf16, m) {
   m.def("quantize_rows(Tensor x, int target_exp=15) -> (Tensor, Tensor)");
   m.def("quantize_rows_folded(Tensor x, Tensor col_exp, int target_exp=15) -> (Tensor, Tensor)");
   m.def("quantize_cols(Tensor x, int target_exp=15, Tensor? row_exp=None) -> (Tensor, Tensor)");
-  m.def("epilogue_ldexp(Tensor c_fp32, Tensor ea, Tensor? eb=None, Tensor? bias=None, float alpha=1.0, float beta=0.0) -> Tensor");
+  m.def("epilogue_ldexp(Tensor c_fp32, Tensor ea, Tensor? eb=None, Tensor? bias=None, float alpha=1.0, float beta=0.0, int eb_scalar=0) -> Tensor");
   m.def("head_amax(Tensor x) -> Tensor");
   m.def("head_scale_cast(Tensor x, Tensor exp_i32, ScalarType out_dtype) -> Tensor");
   m.def("sdpa_check_sticky(Tensor amax_q, Tensor amax_k, Tensor eq, Tensor ek, Tensor(a!) sticky_flag, int limit=30) -> ()");
+  m.def("pack_tensor_audit(Tensor x, int target_exp=15) -> (Tensor, Tensor, Tensor)");
+  m.def("pack_tensor_inplace_audit(Tensor(a!) x_buf, int target_exp=15) -> (Tensor, Tensor)");
+  m.def("pack_rows_audit(Tensor x, int target_exp=15) -> (Tensor, Tensor, Tensor)");
+  m.def("pack_rows_inplace_audit(Tensor(a!) x_buf, int target_exp=15) -> (Tensor, Tensor)");
+  m.def("unpack_fp16_embedding(Tensor w16, Tensor exp_i16, Tensor indices, int padding_idx=-1) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(volta_bf16, CUDA, m) {
@@ -1266,6 +1754,11 @@ TORCH_LIBRARY_IMPL(volta_bf16, CUDA, m) {
   m.impl("head_amax", &volta_bf16::head_amax_cuda);
   m.impl("head_scale_cast", &volta_bf16::head_scale_cast_cuda);
   m.impl("sdpa_check_sticky", &volta_bf16::op_sdpa_check_sticky_cuda);
+  m.impl("pack_tensor_audit", &volta_bf16::op_pack_tensor_audit_cuda);
+  m.impl("pack_tensor_inplace_audit", &volta_bf16::op_pack_tensor_inplace_audit_cuda);
+  m.impl("pack_rows_audit", &volta_bf16::op_pack_rows_audit_cuda);
+  m.impl("pack_rows_inplace_audit", &volta_bf16::op_pack_rows_inplace_audit_cuda);
+  m.impl("unpack_fp16_embedding", &volta_bf16::op_unpack_fp16_embedding_cuda);
 }
 
 TORCH_LIBRARY_IMPL(volta_bf16, Meta, m) {
@@ -1276,6 +1769,11 @@ TORCH_LIBRARY_IMPL(volta_bf16, Meta, m) {
   m.impl("head_amax", &volta_bf16::op_head_amax_meta);
   m.impl("head_scale_cast", &volta_bf16::op_head_scale_cast_meta);
   m.impl("sdpa_check_sticky", &volta_bf16::op_sdpa_check_sticky_meta);
+  m.impl("pack_tensor_audit", &volta_bf16::op_pack_tensor_audit_meta);
+  m.impl("pack_tensor_inplace_audit", &volta_bf16::op_pack_tensor_inplace_audit_meta);
+  m.impl("pack_rows_audit", &volta_bf16::op_pack_rows_audit_meta);
+  m.impl("pack_rows_inplace_audit", &volta_bf16::op_pack_rows_inplace_audit_meta);
+  m.impl("unpack_fp16_embedding", &volta_bf16::op_unpack_fp16_embedding_meta);
 }
 
 TORCH_LIBRARY_IMPL(aten, CUDA, m) {
@@ -1290,7 +1788,7 @@ TORCH_LIBRARY_IMPL(aten, CUDA, m) {
 }
 
 // ============================================================================
-// Pybind11 runtime control & introspection module
+// Pybind11 runtime control, introspection, & SWAR verification module
 // ============================================================================
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1334,4 +1832,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return d;
   });
   m.def("reset_stats", []() { volta_bf16::g_stats.reset(); });
+  m.def("verify_swar_unpack_cuda", []() {
+    auto opts = at::TensorOptions().device(at::kCUDA);
+    auto e4m3_h = at::empty({256}, opts.dtype(at::kHalf));
+    auto e5m2_h = at::empty({256}, opts.dtype(at::kHalf));
+    auto e2m1_h = at::empty({16}, opts.dtype(at::kHalf));
+    auto e8m0_f = at::empty({256}, opts.dtype(at::kFloat));
+    volta_bf16::check_cuda(
+        volta_bf16::core::test_swar_unpack_tables(
+            reinterpret_cast<__half*>(e4m3_h.data_ptr()),
+            reinterpret_cast<__half*>(e5m2_h.data_ptr()),
+            reinterpret_cast<__half*>(e2m1_h.data_ptr()),
+            e8m0_f.data_ptr<float>(),
+            c10::cuda::getCurrentCUDAStream().stream()),
+        "verify_swar_unpack_cuda");
+    return std::make_tuple(e4m3_h, e5m2_h, e2m1_h, e8m0_f);
+  });
 }

@@ -80,7 +80,7 @@ def get_extensions():
         ]
 
     nvcc_flags = ["-O3", cxx_std, "--expt-relaxed-constexpr", "-Xptxas", "-v"] + gencode
-    include_dirs = ["volta_bf16/csrc"] + _nvidia_pip_dirs("include")
+    include_dirs = ["volta_bf16/core", "volta_bf16/torch"] + _nvidia_pip_dirs("include")
     library_dirs = _nvidia_pip_dirs("lib")
     extra_link_args = []
     cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
@@ -103,9 +103,9 @@ def get_extensions():
         CUDAExtension(
             name="volta_bf16._C",
             sources=[
-                "volta_bf16/csrc/volta_bf16_ops.cpp",
-                "volta_bf16/csrc/volta_bf16_kernels.cu",
-                "volta_bf16/csrc/gemm_sm75.cu",
+                "volta_bf16/core/kernels.cu",
+                "volta_bf16/torch/volta_bf16_ops.cpp",
+                "volta_bf16/sm75/gemm_sm75.cu",
             ],
             include_dirs=include_dirs,
             library_dirs=library_dirs,

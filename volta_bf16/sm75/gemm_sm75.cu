@@ -1,7 +1,7 @@
 // Fused BF16 x FP16 -> BF16 GEMM for NVIDIA Turing (sm_75), adapted from turing-bf16
 // and upgraded to signed int16 integer exponents + ldexpf (zero clamping, full BF16 range).
 // Guarded by __CUDA_ARCH__ >= 750 so CUDA 12 builds compile cleanly for sm_70 + sm_75 fatbins.
-#include "volta_bf16_kernels.cuh"
+#include "sm75_gemm.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>

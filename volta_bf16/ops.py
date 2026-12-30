@@ -14,8 +14,10 @@ def _frexp_exp_pos_finite(ax: torch.Tensor) -> torch.Tensor:
     return e.to(torch.int32)
 
 
-def _safe_ldexp(x: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
+def _safe_ldexp(x: torch.Tensor, shift: torch.Tensor | int) -> torch.Tensor:
     """Exact IEEE ldexp for arbitrary shifts (avoids float32 2^shift overflow in torch.ldexp for |shift|>127)."""
+    if isinstance(shift, int):
+        shift = torch.tensor(shift, device=x.device, dtype=torch.int32)
     return torch.ldexp(x.double(), shift).float()
 
 
@@ -70,11 +72,14 @@ def epilogue_ldexp_ref(
     bias: torch.Tensor | None = None,
     alpha: float = 1.0,
     beta: float = 0.0,
+    eb_scalar: int = 0,
 ) -> torch.Tensor:
     """Pure-PyTorch reference: ldexp(c_fp32, ea + eb) * alpha + beta * bias -> single RN to BF16."""
     exp_sum = ea.to(torch.int32)[:, None]
     if eb is not None:
         exp_sum = exp_sum + eb.to(torch.int32)[None, :]
+    elif eb_scalar != 0:
+        exp_sum = exp_sum + int(eb_scalar)
     val = _safe_ldexp(c_fp32.float(), exp_sum)
     if alpha != 1.0:
         val = val * alpha
@@ -145,8 +150,52 @@ def epilogue_ldexp(
     bias: torch.Tensor | None = None,
     alpha: float = 1.0,
     beta: float = 0.0,
+    eb_scalar: int = 0,
 ) -> torch.Tensor:
     if c_fp32.is_cuda and available():
         ext()
-        return torch.ops.volta_bf16.epilogue_ldexp(c_fp32, ea, eb, bias, float(alpha), float(beta))
-    return epilogue_ldexp_ref(c_fp32, ea, eb, bias=bias, alpha=alpha, beta=beta)
+        return torch.ops.volta_bf16.epilogue_ldexp(c_fp32, ea, eb, bias, float(alpha), float(beta), int(eb_scalar))
+    return epilogue_ldexp_ref(c_fp32, ea, eb, bias=bias, alpha=alpha, beta=beta, eb_scalar=eb_scalar)
+
+
+def pack_tensor_audit(
+    x: torch.Tensor, target_exp: int = TARGET_EXP
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack BF16 tensor into FP16 + scalar int16 exponent + bitwise round-trip loss count."""
+    ext()
+    return torch.ops.volta_bf16.pack_tensor_audit(x, int(target_exp))
+
+
+def pack_tensor_inplace_audit(
+    x_buf: torch.Tensor, target_exp: int = TARGET_EXP
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """In-place 2B->2B pack of contiguous BF16 buffer into FP16 + scalar int16 exponent + loss count."""
+    ext()
+    return torch.ops.volta_bf16.pack_tensor_inplace_audit(x_buf, int(target_exp))
+
+
+def pack_rows_audit(
+    x: torch.Tensor, target_exp: int = TARGET_EXP
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-row pack of 2D BF16 tensor into FP16 + int16 row exponents + bitwise round-trip loss count."""
+    ext()
+    return torch.ops.volta_bf16.pack_rows_audit(x, int(target_exp))
+
+
+def pack_rows_inplace_audit(
+    x_buf: torch.Tensor, target_exp: int = TARGET_EXP
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """In-place per-row 2B->2B pack of row-major 2D BF16 buffer into FP16 + int16 row exponents + loss count."""
+    ext()
+    return torch.ops.volta_bf16.pack_rows_inplace_audit(x_buf, int(target_exp))
+
+
+def unpack_fp16_embedding(
+    w16: torch.Tensor,
+    exp_i16: torch.Tensor,
+    indices: torch.Tensor,
+    padding_idx: int = -1,
+) -> torch.Tensor:
+    """Restore bit-exact BF16 rows from packed FP16 embedding table w16 and int16 exponent(s)."""
+    ext()
+    return torch.ops.volta_bf16.unpack_fp16_embedding(w16, exp_i16, indices, int(padding_idx))

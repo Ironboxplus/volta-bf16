@@ -45,7 +45,7 @@ volta-bf16-run = "volta_bf16.sitecustomize_hook:cli_run"
 include = ["volta_bf16*"]
 
 [tool.setuptools.package-data]
-volta_bf16 = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.cpp", "csrc/*.h"]
+volta_bf16 = ["core/*.cuh", "core/*.cu", "torch/*.cpp", "torch/*.h", "sm75/*.cu"]
 
 [tool.ruff]
 line-length = 120
