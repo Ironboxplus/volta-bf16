@@ -15,6 +15,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace volta_bf16 {
 namespace {
@@ -705,6 +706,60 @@ __device__ __forceinline__ float load_as_f32<__half>(__half v) {
 }
 
 template <typename T>
+__global__ void head_amax_vec_kernel(
+    const T* __restrict__ x,
+    float* __restrict__ amax_out,
+    int64_t B,
+    int64_t H,
+    int64_t S,
+    int64_t D8,
+    int64_t sb8,
+    int64_t sh8,
+    int64_t ss8) {
+  const int64_t bh = blockIdx.x;
+  if (bh >= B * H) return;
+  const int64_t b = bh / H;
+  const int64_t h = bh - b * H;
+  const uint4* base = reinterpret_cast<const uint4*>(x) + b * sb8 + h * sh8;
+  const bool contig_sd = (ss8 == D8);
+  const int64_t total8 = S * D8;
+
+  float amax = 0.f;
+  for (int64_t idx = threadIdx.x; idx < total8; idx += blockDim.x) {
+    uint4 v;
+    if (contig_sd) {
+      v = __ldg(base + idx);
+    } else {
+      const int64_t s = idx / D8;
+      const int64_t d8 = idx - s * D8;
+      v = __ldg(base + s * ss8 + d8);
+    }
+    if constexpr (std::is_same<T, __nv_bfloat16>::value) {
+      const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float2 f = __bfloat1622float2(p[j]);
+        if (is_finite_f32(f.x)) amax = fmaxf(amax, fabsf(f.x));
+        if (is_finite_f32(f.y)) amax = fmaxf(amax, fabsf(f.y));
+      }
+    } else {
+      const __half2* p = reinterpret_cast<const __half2*>(&v);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float2 f = __half22float2(p[j]);
+        if (is_finite_f32(f.x)) amax = fmaxf(amax, fabsf(f.x));
+        if (is_finite_f32(f.y)) amax = fmaxf(amax, fabsf(f.y));
+      }
+    }
+  }
+  __shared__ float smem[32];
+  amax = block_max_f32(amax, smem);
+  if (threadIdx.x == 0) {
+    amax_out[bh] = amax;
+  }
+}
+
+template <typename T>
 __global__ void head_amax_kernel(
     const T* __restrict__ x,
     float* __restrict__ amax_out,
@@ -760,6 +815,71 @@ __device__ __forceinline__ __nv_bfloat16 f32_to_out<__half, __nv_bfloat16>(float
 template <>
 __device__ __forceinline__ __nv_bfloat16 f32_to_out<__nv_bfloat16, __nv_bfloat16>(float f) {
   return __float2bfloat16_rn(f);
+}
+
+template <typename InT, typename OutT>
+__global__ void head_scale_cast_vec_kernel(
+    const InT* __restrict__ x,
+    const int32_t* __restrict__ exp_i32,
+    OutT* __restrict__ out,
+    int64_t B,
+    int64_t H,
+    int64_t S,
+    int64_t D8,
+    int64_t sb8,
+    int64_t sh8,
+    int64_t ss8) {
+  const int64_t SD8 = S * D8;
+  const int64_t total8 = B * H * SD8;
+  const bool contig_sd = (ss8 == D8);
+  const uint4* xv = reinterpret_cast<const uint4*>(x);
+  uint4* ov = reinterpret_cast<uint4*>(out);
+
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total8;
+       idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const int64_t bh = idx / SD8;
+    const int64_t rem = idx - bh * SD8;
+    const int64_t b = bh / H;
+    const int64_t h = bh - b * H;
+    const int shift = exp_i32[bh];
+
+    uint4 v;
+    if (contig_sd) {
+      v = __ldg(xv + b * sb8 + h * sh8 + rem);
+    } else {
+      const int64_t s = rem / D8;
+      const int64_t d8 = rem - s * D8;
+      v = __ldg(xv + b * sb8 + h * sh8 + s * ss8 + d8);
+    }
+
+    uint4 out_v;
+    float2 f[4];
+    if constexpr (std::is_same<InT, __nv_bfloat16>::value) {
+      const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) f[j] = __bfloat1622float2(p[j]);
+    } else {
+      const __half2* p = reinterpret_cast<const __half2*>(&v);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) f[j] = __half22float2(p[j]);
+    }
+
+    if constexpr (std::is_same<OutT, __half>::value) {
+      __half2* oh = reinterpret_cast<__half2*>(&out_v);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        oh[j] = __floats2half2_rn(ldexpf(f[j].x, shift), ldexpf(f[j].y, shift));
+      }
+    } else {
+      __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&out_v);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        ob[j] = __floats2bfloat162_rn(ldexpf(f[j].x, shift), ldexpf(f[j].y, shift));
+      }
+    }
+    ov[idx] = out_v;
+  }
 }
 
 template <typename InT, typename OutT>
@@ -1190,7 +1310,22 @@ at::Tensor head_amax_cuda(const at::Tensor& x) {
     return out;
   }
   auto stream = c10::cuda::getCurrentCUDAStream();
-  if (x.scalar_type() == at::kBFloat16) {
+  const bool vec_ok = (x.stride(3) == 1) && ((D & 7) == 0) &&
+                      ((x.stride(0) & 7) == 0) && ((x.stride(1) & 7) == 0) && ((x.stride(2) & 7) == 0) &&
+                      is_aligned16(x.data_ptr());
+  if (vec_ok) {
+    if (x.scalar_type() == at::kBFloat16) {
+      head_amax_vec_kernel<__nv_bfloat16><<<static_cast<unsigned>(B * H), 256, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+          out.data_ptr<float>(),
+          B, H, S, D >> 3, x.stride(0) >> 3, x.stride(1) >> 3, x.stride(2) >> 3);
+    } else {
+      head_amax_vec_kernel<__half><<<static_cast<unsigned>(B * H), 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(x.data_ptr()),
+          out.data_ptr<float>(),
+          B, H, S, D >> 3, x.stride(0) >> 3, x.stride(1) >> 3, x.stride(2) >> 3);
+    }
+  } else if (x.scalar_type() == at::kBFloat16) {
     head_amax_kernel<__nv_bfloat16><<<static_cast<unsigned>(B * H), 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
         out.data_ptr<float>(),
@@ -1217,27 +1352,56 @@ at::Tensor head_scale_cast_cuda(const at::Tensor& x, const at::Tensor& exp_i32, 
   auto out = at::empty({B, H, S, D}, x.options().dtype(out_dtype));
   if (out.numel() == 0) return out;
   auto stream = c10::cuda::getCurrentCUDAStream();
-  const int blocks = static_cast<int>(std::min<int64_t>((out.numel() + 255) / 256, 4096));
-  if (x.scalar_type() == at::kBFloat16 && out_dtype == at::kHalf) {
-    head_scale_cast_kernel<__nv_bfloat16, __half><<<blocks, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), e.data_ptr<int32_t>(),
-        reinterpret_cast<__half*>(out.data_ptr()),
-        B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3));
-  } else if (x.scalar_type() == at::kHalf && out_dtype == at::kBFloat16) {
-    head_scale_cast_kernel<__half, __nv_bfloat16><<<blocks, 256, 0, stream>>>(
-        reinterpret_cast<const __half*>(x.data_ptr()), e.data_ptr<int32_t>(),
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
-        B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3));
-  } else if (x.scalar_type() == at::kHalf && out_dtype == at::kHalf) {
-    head_scale_cast_kernel<__half, __half><<<blocks, 256, 0, stream>>>(
-        reinterpret_cast<const __half*>(x.data_ptr()), e.data_ptr<int32_t>(),
-        reinterpret_cast<__half*>(out.data_ptr()),
-        B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3));
+  const bool vec_ok = (x.stride(3) == 1) && ((D & 7) == 0) &&
+                      ((x.stride(0) & 7) == 0) && ((x.stride(1) & 7) == 0) && ((x.stride(2) & 7) == 0) &&
+                      is_aligned16(x.data_ptr()) && is_aligned16(out.data_ptr());
+  if (vec_ok) {
+    const int64_t total8 = out.numel() >> 3;
+    const int blocks = static_cast<int>(std::min<int64_t>((total8 + 255) / 256, 4096));
+    if (x.scalar_type() == at::kBFloat16 && out_dtype == at::kHalf) {
+      head_scale_cast_vec_kernel<__nv_bfloat16, __half><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), e.data_ptr<int32_t>(),
+          reinterpret_cast<__half*>(out.data_ptr()),
+          B, H, S, D >> 3, x.stride(0) >> 3, x.stride(1) >> 3, x.stride(2) >> 3);
+    } else if (x.scalar_type() == at::kHalf && out_dtype == at::kBFloat16) {
+      head_scale_cast_vec_kernel<__half, __nv_bfloat16><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(x.data_ptr()), e.data_ptr<int32_t>(),
+          reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+          B, H, S, D >> 3, x.stride(0) >> 3, x.stride(1) >> 3, x.stride(2) >> 3);
+    } else if (x.scalar_type() == at::kHalf && out_dtype == at::kHalf) {
+      head_scale_cast_vec_kernel<__half, __half><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(x.data_ptr()), e.data_ptr<int32_t>(),
+          reinterpret_cast<__half*>(out.data_ptr()),
+          B, H, S, D >> 3, x.stride(0) >> 3, x.stride(1) >> 3, x.stride(2) >> 3);
+    } else {
+      head_scale_cast_vec_kernel<__nv_bfloat16, __nv_bfloat16><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), e.data_ptr<int32_t>(),
+          reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+          B, H, S, D >> 3, x.stride(0) >> 3, x.stride(1) >> 3, x.stride(2) >> 3);
+    }
   } else {
-    head_scale_cast_kernel<__nv_bfloat16, __nv_bfloat16><<<blocks, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), e.data_ptr<int32_t>(),
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
-        B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3));
+    const int blocks = static_cast<int>(std::min<int64_t>((out.numel() + 255) / 256, 4096));
+    if (x.scalar_type() == at::kBFloat16 && out_dtype == at::kHalf) {
+      head_scale_cast_kernel<__nv_bfloat16, __half><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), e.data_ptr<int32_t>(),
+          reinterpret_cast<__half*>(out.data_ptr()),
+          B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3));
+    } else if (x.scalar_type() == at::kHalf && out_dtype == at::kBFloat16) {
+      head_scale_cast_kernel<__half, __nv_bfloat16><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(x.data_ptr()), e.data_ptr<int32_t>(),
+          reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+          B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3));
+    } else if (x.scalar_type() == at::kHalf && out_dtype == at::kHalf) {
+      head_scale_cast_kernel<__half, __half><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(x.data_ptr()), e.data_ptr<int32_t>(),
+          reinterpret_cast<__half*>(out.data_ptr()),
+          B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3));
+    } else {
+      head_scale_cast_kernel<__nv_bfloat16, __nv_bfloat16><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), e.data_ptr<int32_t>(),
+          reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+          B, H, S, D, x.stride(0), x.stride(1), x.stride(2), x.stride(3));
+    }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;

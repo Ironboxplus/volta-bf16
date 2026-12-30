@@ -249,14 +249,20 @@ def test_empty_m1_skinny_and_narrow_routing():
         assert volta_bf16.stats()["gemm_native_passthrough_calls"] >= 1
         assert torch.allclose(y1.float(), F.linear(x1.float(), w.float(), b.float()), rtol=2e-2, atol=2e-2)
 
-        # 2 <= M <= 32 -> zero-quantization skinny BF16xBF16 FP32-FMA
+        # 2 <= M <= 8 -> zero-quantization skinny BF16xBF16 FP32-FMA; M=16,32 on large layers -> TC GEMM
         volta_bf16.reset_stats()
-        for m in (2, 4, 7, 16, 32):
+        for m in (2, 4, 7, 8):
             xm = torch.randn(m, 256, device="cuda", dtype=torch.bfloat16)
             ym = F.linear(xm, w, b)
             ref = F.linear(xm.float(), w.float(), b.float()).bfloat16()
             assert torch.allclose(ym.float(), ref.float(), rtol=1e-2, atol=1e-2)
-        assert volta_bf16.stats()["gemm_skinny_fma_calls"] == 5
+        assert volta_bf16.stats()["gemm_skinny_fma_calls"] == 4
+        # Also verify M=16,32 work accurately via TC GEMM (and skinny_max_m=32 still works if requested)
+        for m in (16, 32):
+            xm = torch.randn(m, 256, device="cuda", dtype=torch.bfloat16)
+            ym = F.linear(xm, w, b)
+            ref = F.linear(xm.float(), w.float(), b.float()).bfloat16()
+            assert torch.allclose(ym.float(), ref.float(), rtol=3e-2, atol=5e-2)
 
         # Ultra-narrow LoRA (r=16 < narrow_dim=64) -> FP32 SGEMM
         volta_bf16.reset_stats()

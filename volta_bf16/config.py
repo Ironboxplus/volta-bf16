@@ -60,8 +60,8 @@ class Config:
     chunk_mb: int = 128
     # Minimum M to intercept (M < min_m passes through to native at::cuda::<op>)
     min_m: int = 2
-    # Upper bound M for zero-quantization BF16xBF16 FP32-FMA skinny GEMM
-    skinny_max_m: int = 32
+    # Upper bound M for zero-quantization BF16xBF16 FP32-FMA skinny GEMM (empirically optimal <= 8 on V100)
+    skinny_max_m: int = 8
     # Ultra-narrow dimension threshold (min(M, N, K) < narrow_dim uses FP32 SGEMM, e.g. LoRA)
     narrow_dim: int = 64
     # GEMM implementation: "auto" | "cublas" | "sm75_fused"
@@ -93,7 +93,7 @@ class Config:
             cache_mb=_parse_cache_mb(os.environ.get("VOLTA_BF16_CACHE_MB")),
             chunk_mb=chunk_mb,
             min_m=max(1, _env_int("VOLTA_BF16_MIN_M", 2)),
-            skinny_max_m=max(0, _env_int("VOLTA_BF16_SKINNY_MAX_M", 32)),
+            skinny_max_m=max(0, _env_int("VOLTA_BF16_SKINNY_MAX_M", 8)),
             narrow_dim=max(0, _env_int("VOLTA_BF16_NARROW_DIM", 64)),
             gemm=gemm,
             attn_check=_env_bool("VOLTA_BF16_ATTN_CHECK", True),

@@ -38,7 +38,7 @@ VOLTA_BF16=1 python train.py
 | `VOLTA_BF16_CACHE_MB` | `auto` | Static weight cache budget (`auto`, `0`, or MiB) |
 | `VOLTA_BF16_CHUNK_MB` | `128` | Max FP32 GEMM scratch workspace per chunk (MiB) |
 | `VOLTA_BF16_MIN_M` | `2` | Minimum `M` intercepted (`M=1` uses native kernel) |
-| `VOLTA_BF16_SKINNY_MAX_M` | `32` | Max `M` for zero-quantization BF16xBF16 FMA kernel |
+| `VOLTA_BF16_SKINNY_MAX_M` | `8` | Max `M` for zero-quantization BF16xBF16 FMA kernel |
 | `VOLTA_BF16_NARROW_DIM` | `64` | Threshold below which narrow GEMMs use FP32 SGEMM |
 | `VOLTA_BF16_GEMM` | `auto` | `auto`, `cublas`, or `sm75_fused` |
 | `VOLTA_BF16_ATTN_CHECK` | `1` | Overflow retry + FP32 mem-eff fallback in SDPA backward |

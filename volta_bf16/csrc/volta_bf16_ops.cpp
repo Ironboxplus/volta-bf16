@@ -47,7 +47,7 @@ std::atomic<bool> g_force_all_gpus{false};
 std::atomic<int64_t> g_cache_mb{-1};
 std::atomic<int64_t> g_chunk_mb{128};
 std::atomic<int64_t> g_min_m{2};
-std::atomic<int64_t> g_skinny_max_m{32};
+std::atomic<int64_t> g_skinny_max_m{8};
 std::atomic<int64_t> g_narrow_dim{64};
 // gemm_mode: 0 = auto, 1 = cublas, 2 = sm75_fused
 std::atomic<int64_t> g_gemm_mode{0};
@@ -540,9 +540,10 @@ void bf16_gemm_2d_impl(
     return;
   }
 
-  // 2. Ultra-narrow dimensions (e.g. LoRA r <= 64): FP32 SGEMM is both faster & full FP32 precision.
+  // 2. Ultra-narrow dimensions (e.g. LoRA r <= 64 where N or K < narrow, or small M on small layers):
+  //    FP32 SGEMM is faster & exact. Large-weight layers (N, K >= 256) at M >= 9 benefit from Tensor Cores!
   const int64_t narrow = g_narrow_dim.load(std::memory_order_relaxed);
-  if (std::min({M, N, K}) < narrow) {
+  if (std::min(N, K) < narrow || (M < narrow && std::min(N, K) < 256)) {
     g_stats.gemm_fp32_narrow_calls.fetch_add(1, std::memory_order_relaxed);
     auto a32 = mat1.to(at::kFloat);
     auto b32 = mat2.to(at::kFloat);
