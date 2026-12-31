@@ -79,6 +79,55 @@ cudaError_t quantize_rows_inplace(
     int target_exp,
     cudaStream_t stream);
 
+// Fused BF16 RMSNorm + exact int16-exponent FP16 row packing (1-pass register-cached for H <= 4096).
+// Computes strict IEEE FP32 variance (1.0f / sqrtf(ss / H + eps)), rounds normalized value to BF16
+// before finite amax + bf16_ldexp_to_half for exact parity with unfused rmsnorm -> quantize_rows.
+cudaError_t fused_rmsnorm_pack(
+    const __nv_bfloat16* x,       // [M, H]
+    const __nv_bfloat16* weight,  // [H]
+    __half* y16_out,              // [M, H]
+    int16_t* e_inv_out,           // [M]
+    int64_t M,
+    int64_t H,
+    int64_t sx0,
+    int64_t sy0,
+    float eps,
+    bool unit_offset,             // false: w, true: (1 + w) for Gemma/Qwen3.5
+    int target_exp,
+    cudaStream_t stream);
+
+// Fused in-place residual add (residual = bf16(x + residual)) + BF16 RMSNorm + FP16 row packing.
+// Returns cudaErrorInvalidValue if M > 1 && (sr0 < H || sy0 < H).
+cudaError_t fused_add_rmsnorm_pack(
+    const __nv_bfloat16* x,       // [M, H]
+    __nv_bfloat16* residual,      // [M, H] updated IN-PLACE: residual = bf16(x + residual)
+    const __nv_bfloat16* weight,  // [H]
+    __half* y16_out,              // [M, H]
+    int16_t* e_inv_out,           // [M]
+    int64_t M,
+    int64_t H,
+    int64_t sx0,
+    int64_t sr0,
+    int64_t sy0,
+    float eps,
+    bool unit_offset,
+    int target_exp,
+    cudaStream_t stream);
+
+// Fused gated activation (0 = SiLU, 1 = GeLU-tanh) on BF16 [M, 2*D] + FP16 row packing [M, D].
+// Register-cached 1-pass for D <= 4096, 2-pass for D > 4096 or unaligned D.
+cudaError_t fused_act_mul_pack(
+    const __nv_bfloat16* gate_up, // [M, 2*D] (first D = gate, second D = up)
+    __half* y16_out,              // [M, D]
+    int16_t* e_inv_out,           // [M]
+    int64_t M,
+    int64_t D,
+    int64_t sx0,
+    int64_t sy0,
+    int act_type,                 // 0 = SiLU, 1 = GeLU-tanh
+    int target_exp,
+    cudaStream_t stream);
+
 // ---------------------------------------------------------------------------
 // Load-Time Grouped Read-Only Audit, In-Place Weight Pack & Embedding Unpack (pack.cu)
 // ---------------------------------------------------------------------------
@@ -174,7 +223,9 @@ cudaError_t accumulate_ldexp_2d(
     cudaStream_t stream);
 
 // When eb == nullptr, uses ea[m] + eb_scalar with zero eb HBM reads and full BF16 overflow immunity.
-// Returns cudaErrorInvalidValue if M < 0 || Nc < 0, or if eb != nullptr && eb_scalar != 0.
+// When eb != nullptr && eb_is_scalar, reads 1-element device scalar *eb (CUDA-Graph safe, zero ea.add_).
+// Returns cudaErrorInvalidValue if M < 0 || Nc < 0, if eb != nullptr && eb_scalar != 0,
+// or if eb == nullptr && eb_is_scalar.
 cudaError_t epilogue_ldexp_2d(
     const float* c_fp32,
     const int16_t* ea,
@@ -190,12 +241,15 @@ cudaError_t epilogue_ldexp_2d(
     float alpha,
     float beta,
     cudaStream_t stream,
-    int eb_scalar = 0);
+    int eb_scalar = 0,
+    bool eb_is_scalar = false);
 
-// Exact FP32 output epilogue: out_f32[m, n] = ldexpf(c * alpha, ea[m] + (eb ? eb[n] : eb_scalar)) + bias.
+// Exact FP32 output epilogue: out_f32[m, n] = ldexpf(c * alpha, ea[m] + ew) + bias.
+// Supports eb == nullptr (eb_scalar), eb != nullptr && eb_is_scalar (*eb), or per-col eb[n].
 // Supports in-place execution (c_fp32 == out_f32) when contiguous: out_sn == 1 && (M <= 1 || out_sm == Nc).
 // Returns cudaErrorInvalidValue if M < 0 || Nc < 0, if both bias_bf16 and bias_f32 are non-null,
-// if eb != nullptr && eb_scalar != 0, or if in-place stride preconditions are violated.
+// if eb != nullptr && eb_scalar != 0, if eb == nullptr && eb_is_scalar,
+// or if in-place stride preconditions are violated.
 cudaError_t epilogue_ldexp_2d_f32(
     const float* c_fp32,
     const int16_t* ea,
@@ -209,7 +263,25 @@ cudaError_t epilogue_ldexp_2d_f32(
     int64_t out_sn,
     float alpha,
     cudaStream_t stream,
-    int eb_scalar = 0);
+    int eb_scalar = 0,
+    bool eb_is_scalar = false);
+
+// Fused FP32 GEMM ldexp epilogue + gated activation (0 = SiLU, 1 = GeLU-tanh) + FP16 row packing.
+// Eliminates epilogue_ldexp_2d + act_and_mul + quantize_rows HBM roundtrips in one kernel.
+// Register-cached 1-pass for D <= 4096, 2-pass L2-friendly for D > 4096 or unaligned D.
+cudaError_t epilogue_act_mul_pack_f32(
+    const float* c_fp32,          // [M, 2*D] contiguous FP32 GEMM output (gate | up)
+    const int16_t* ea,            // [M] input row exponent
+    const int16_t* eb,            // nullptr (uses eb_scalar) OR [1] (device scalar) OR [2*D] (per-row)
+    int eb_len,                   // 0 (use eb_scalar), 1 (device scalar *eb), or 2*D (per-row eb[col])
+    int eb_scalar,                // used iff eb == nullptr
+    __half* y16_out,              // [M, D] packed FP16 activation for down_proj!
+    int16_t* e_inv_out,           // [M] row exponent for down_proj!
+    int64_t M,
+    int64_t D,
+    int act_type,                 // 0 = SiLU, 1 = GeLU-tanh
+    int target_exp,
+    cudaStream_t stream);
 
 cudaError_t epilogue_ldexp_3d(
     const float* c_fp32,

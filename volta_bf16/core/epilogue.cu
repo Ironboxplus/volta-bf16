@@ -92,10 +92,13 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_vec_kernel(
     int64_t out_sm,
     float m_alpha,
     float beta,
-    int exp_bias) {
+    int exp_bias,
+    bool eb_is_scalar) {
   const int64_t Nc8 = Nc >> 3;
   const int64_t total8 = M * Nc8;
   const bool has_bias = (bias != nullptr && beta != 0.0f);
+  const int eb_dev = (eb != nullptr && eb_is_scalar) ? static_cast<int>(__ldg(eb)) : 0;
+  const bool per_col_eb = (eb != nullptr && !eb_is_scalar);
 
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < total8;
@@ -106,10 +109,10 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_vec_kernel(
 
     const float4 c0 = __ldg(reinterpret_cast<const float4*>(c_fp32 + m * Nc + n));
     const float4 c1 = __ldg(reinterpret_cast<const float4*>(c_fp32 + m * Nc + n + 4));
-    const int ea_m = static_cast<int>(__ldg(ea + m)) + exp_bias;
+    const int ea_m = static_cast<int>(__ldg(ea + m)) + exp_bias + eb_dev;
 
     int e0, e1, e2, e3, e4, e5, e6, e7;
-    if (eb != nullptr) {
+    if (per_col_eb) {
       const uint4 ev = __ldg(reinterpret_cast<const uint4*>(eb + n));
       e0 = ea_m + static_cast<int>(static_cast<int16_t>(ev.x & 0xFFFFu));
       e1 = ea_m + static_cast<int>(static_cast<int16_t>(ev.x >> 16));
@@ -170,8 +173,11 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_general_kernel(
     int64_t out_sn,
     float m_alpha,
     float beta,
-    int exp_bias) {
+    int exp_bias,
+    bool eb_is_scalar) {
   const int64_t total = M * Nc;
+  const int eb_dev = (eb != nullptr && eb_is_scalar) ? static_cast<int>(__ldg(eb)) : 0;
+  const bool per_col_eb = (eb != nullptr && !eb_is_scalar);
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < total;
        idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -179,7 +185,8 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_general_kernel(
     const int64_t n = idx - m * Nc;
     float c = c_fp32[idx];
     if (m_alpha != 1.0f) c *= m_alpha;
-    const int exp_sum = static_cast<int>(ea[m]) + exp_bias + (eb ? static_cast<int>(eb[n]) : 0);
+    const int exp_sum =
+        static_cast<int>(ea[m]) + exp_bias + eb_dev + (per_col_eb ? static_cast<int>(eb[n]) : 0);
     float v = ldexpf(c, exp_sum);
     if (bias != nullptr && beta != 0.0f) {
       v += beta * __bfloat162float(bias[m * bias_sm + n * bias_sn]);
@@ -244,9 +251,12 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_f32_vec_kernel(
     int64_t Nc,
     int64_t out_sm,
     float m_alpha,
-    int exp_bias) {
+    int exp_bias,
+    bool eb_is_scalar) {
   const int64_t Nc4 = Nc >> 2;
   const int64_t total4 = M * Nc4;
+  const int eb_dev = (eb != nullptr && eb_is_scalar) ? static_cast<int>(__ldg(eb)) : 0;
+  const bool per_col_eb = (eb != nullptr && !eb_is_scalar);
 
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < total4;
@@ -263,9 +273,9 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_f32_vec_kernel(
       c.w *= m_alpha;
     }
 
-    const int ea_m = static_cast<int>(__ldg(ea + m)) + exp_bias;
+    const int ea_m = static_cast<int>(__ldg(ea + m)) + exp_bias + eb_dev;
     int e0, e1, e2, e3;
-    if (eb != nullptr) {
+    if (per_col_eb) {
       const uint2 ev = __ldg(reinterpret_cast<const uint2*>(eb + n));
       e0 = ea_m + static_cast<int>(static_cast<int16_t>(ev.x & 0xFFFFu));
       e1 = ea_m + static_cast<int>(static_cast<int16_t>(ev.x >> 16));
@@ -314,8 +324,11 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_f32_general_kernel(
     int64_t out_sm,
     int64_t out_sn,
     float m_alpha,
-    int exp_bias) {
+    int exp_bias,
+    bool eb_is_scalar) {
   const int64_t total = M * Nc;
+  const int eb_dev = (eb != nullptr && eb_is_scalar) ? static_cast<int>(__ldg(eb)) : 0;
+  const bool per_col_eb = (eb != nullptr && !eb_is_scalar);
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < total;
        idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -323,8 +336,8 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_f32_general_kernel(
     const int64_t n = idx - m * Nc;
     float c = c_fp32[idx];
     if (m_alpha != 1.0f) c *= m_alpha;
-    const int e = static_cast<int>(__ldg(ea + m)) + exp_bias +
-                  (eb != nullptr ? static_cast<int>(__ldg(eb + n)) : 0);
+    const int e = static_cast<int>(__ldg(ea + m)) + exp_bias + eb_dev +
+                  (per_col_eb ? static_cast<int>(__ldg(eb + n)) : 0);
     float v = ldexpf(c, e);
     if constexpr (BIAS_MODE == 1) {
       v += __bfloat162float(__ldg(bias_bf16 + n));
@@ -349,23 +362,283 @@ cudaError_t launch_epilogue_ldexp_2d_f32(
     int64_t out_sn,
     float m_alpha,
     cudaStream_t stream,
-    int exp_bias) {
+    int exp_bias,
+    bool eb_is_scalar) {
   const bool vec_ok =
       ((Nc & 3) == 0) && (out_sn == 1) && ((out_sm & 3) == 0) &&
       is_aligned16(c_fp32) && is_aligned16(out_f32) &&
-      (eb == nullptr || is_aligned8(eb)) &&
+      (eb == nullptr || eb_is_scalar || is_aligned8(eb)) &&
       (bias_bf16 == nullptr || is_aligned8(bias_bf16)) &&
       (bias_f32 == nullptr || is_aligned16(bias_f32));
   if (vec_ok) {
     const int64_t total4 = M * (Nc >> 2);
     const int blocks = static_cast<int>(std::min<int64_t>((total4 + 255) / 256, 4096));
     epilogue_ldexp_2d_f32_vec_kernel<BIAS_MODE><<<blocks, 256, 0, stream>>>(
-        c_fp32, ea, eb, bias_bf16, bias_f32, out_f32, M, Nc, out_sm, m_alpha, exp_bias);
+        c_fp32, ea, eb, bias_bf16, bias_f32, out_f32, M, Nc, out_sm, m_alpha, exp_bias, eb_is_scalar);
   } else {
     const int64_t total = M * Nc;
     const int blocks = static_cast<int>(std::min<int64_t>((total + 255) / 256, 4096));
     epilogue_ldexp_2d_f32_general_kernel<BIAS_MODE><<<blocks, 256, 0, stream>>>(
-        c_fp32, ea, eb, bias_bf16, bias_f32, out_f32, M, Nc, out_sm, out_sn, m_alpha, exp_bias);
+        c_fp32, ea, eb, bias_bf16, bias_f32, out_f32, M, Nc, out_sm, out_sn, m_alpha, exp_bias, eb_is_scalar);
+  }
+  return cudaGetLastError();
+}
+
+// ============================================================================
+// 3. Fused FP32 GEMM ldexp epilogue + gated activation + FP16 row packing
+//    Reads c_fp32 [M, 2*D] once per pass (1-pass reg-cached D<=4096, 2-pass D>4096).
+// ============================================================================
+
+__device__ __forceinline__ float fmax_finite_f32(float amax, float x) {
+  return is_finite_f32(x) ? fmaxf(amax, fabsf(x)) : amax;
+}
+
+__device__ __forceinline__ float fmax_finite_f4(float amax, const float4& v) {
+  amax = fmax_finite_f32(amax, v.x);
+  amax = fmax_finite_f32(amax, v.y);
+  amax = fmax_finite_f32(amax, v.z);
+  amax = fmax_finite_f32(amax, v.w);
+  return amax;
+}
+
+__device__ __forceinline__ uint2 float4_ldexp_to_half4(const float4& v, int shift) {
+  const __half2 h0 = __floats2half2_rn(ldexpf(v.x, shift), ldexpf(v.y, shift));
+  const __half2 h1 = __floats2half2_rn(ldexpf(v.z, shift), ldexpf(v.w, shift));
+  uint2 out;
+  std::memcpy(&out.x, &h0, sizeof(out.x));
+  std::memcpy(&out.y, &h1, sizeof(out.y));
+  return out;
+}
+
+__device__ __forceinline__ uint4 float4x2_ldexp_to_half8(
+    const float4& v0, const float4& v1, int shift) {
+  const uint2 lo = float4_ldexp_to_half4(v0, shift);
+  const uint2 hi = float4_ldexp_to_half4(v1, shift);
+  return make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
+template <int ACT_TYPE, int EB_PER_COL>
+__device__ __forceinline__ float4 eval_epilogue_act_mul_4(
+    const float4* cg4,
+    const float4* cu4,
+    const int16_t* eb,
+    int64_t D,
+    int64_t vc4,
+    int row_base_exp) {
+  const float4 g = __ldg(cg4 + vc4);
+  const float4 u = __ldg(cu4 + vc4);
+  float4 v;
+  if constexpr (EB_PER_COL == 0) {
+    v.x = apply_act_f32<ACT_TYPE>(ldexpf(g.x, row_base_exp)) * ldexpf(u.x, row_base_exp);
+    v.y = apply_act_f32<ACT_TYPE>(ldexpf(g.y, row_base_exp)) * ldexpf(u.y, row_base_exp);
+    v.z = apply_act_f32<ACT_TYPE>(ldexpf(g.z, row_base_exp)) * ldexpf(u.z, row_base_exp);
+    v.w = apply_act_f32<ACT_TYPE>(ldexpf(g.w, row_base_exp)) * ldexpf(u.w, row_base_exp);
+  } else {
+    const uint2 eg = __ldg(reinterpret_cast<const uint2*>(eb) + vc4);
+    const uint2 eu = __ldg(reinterpret_cast<const uint2*>(eb + D) + vc4);
+    v.x = apply_act_f32<ACT_TYPE>(ldexpf(g.x, row_base_exp + static_cast<int>(static_cast<int16_t>(eg.x & 0xFFFFu)))) *
+          ldexpf(u.x, row_base_exp + static_cast<int>(static_cast<int16_t>(eu.x & 0xFFFFu)));
+    v.y = apply_act_f32<ACT_TYPE>(ldexpf(g.y, row_base_exp + static_cast<int>(static_cast<int16_t>(eg.x >> 16)))) *
+          ldexpf(u.y, row_base_exp + static_cast<int>(static_cast<int16_t>(eu.x >> 16)));
+    v.z = apply_act_f32<ACT_TYPE>(ldexpf(g.z, row_base_exp + static_cast<int>(static_cast<int16_t>(eg.y & 0xFFFFu)))) *
+          ldexpf(u.z, row_base_exp + static_cast<int>(static_cast<int16_t>(eu.y & 0xFFFFu)));
+    v.w = apply_act_f32<ACT_TYPE>(ldexpf(g.w, row_base_exp + static_cast<int>(static_cast<int16_t>(eg.y >> 16)))) *
+          ldexpf(u.w, row_base_exp + static_cast<int>(static_cast<int16_t>(eu.y >> 16)));
+  }
+  return v;
+}
+
+template <int ACT_TYPE, int EB_PER_COL, int CACHE_VECS>
+__global__ void __launch_bounds__(256) epilogue_act_mul_pack_f32_1pass_kernel(
+    const float* __restrict__ c_fp32,
+    const int16_t* __restrict__ ea,
+    const int16_t* __restrict__ eb,
+    int eb_scalar,
+    __half* __restrict__ y16_out,
+    int16_t* __restrict__ e_inv_out,
+    int64_t M,
+    int64_t D,
+    int target_exp) {
+  const int64_t m = static_cast<int64_t>(blockIdx.x);
+  if (m >= M) return;
+
+  const int row_base_exp =
+      static_cast<int>(__ldg(ea + m)) +
+      ((EB_PER_COL == 0) ? ((eb != nullptr) ? static_cast<int>(__ldg(eb)) : eb_scalar) : 0);
+
+  const float* row_c = c_fp32 + m * (D << 1);
+  const float4* cg4 = reinterpret_cast<const float4*>(row_c);
+  const float4* cu4 = reinterpret_cast<const float4*>(row_c + D);
+  uint4* yr = reinterpret_cast<uint4*>(y16_out + m * D);
+  const int64_t D8 = D >> 3;
+  const int64_t idx0 = static_cast<int64_t>(threadIdx.x);
+
+  float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 b1 = make_float4(0.f, 0.f, 0.f, 0.f);
+  float amax = 0.0f;
+
+  if (idx0 < D8) {
+    a0 = eval_epilogue_act_mul_4<ACT_TYPE, EB_PER_COL>(cg4, cu4, eb, D, idx0 << 1, row_base_exp);
+    amax = fmax_finite_f4(amax, a0);
+    a1 = eval_epilogue_act_mul_4<ACT_TYPE, EB_PER_COL>(cg4, cu4, eb, D, (idx0 << 1) + 1, row_base_exp);
+    amax = fmax_finite_f4(amax, a1);
+  }
+  if constexpr (CACHE_VECS == 2) {
+    const int64_t idx1 = idx0 + 256;
+    if (idx1 < D8) {
+      b0 = eval_epilogue_act_mul_4<ACT_TYPE, EB_PER_COL>(cg4, cu4, eb, D, idx1 << 1, row_base_exp);
+      amax = fmax_finite_f4(amax, b0);
+      b1 = eval_epilogue_act_mul_4<ACT_TYPE, EB_PER_COL>(cg4, cu4, eb, D, (idx1 << 1) + 1, row_base_exp);
+      amax = fmax_finite_f4(amax, b1);
+    }
+  }
+
+  __shared__ float smem[32];
+  amax = block_max_f32(amax, smem);
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (threadIdx.x == 0) {
+    e_inv_out[m] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+
+  if (idx0 < D8) {
+    yr[idx0] = float4x2_ldexp_to_half8(a0, a1, shift);
+  }
+  if constexpr (CACHE_VECS == 2) {
+    const int64_t idx1 = idx0 + 256;
+    if (idx1 < D8) {
+      yr[idx1] = float4x2_ldexp_to_half8(b0, b1, shift);
+    }
+  }
+}
+
+template <int ACT_TYPE, int EB_PER_COL>
+__global__ void __launch_bounds__(256) epilogue_act_mul_pack_f32_2pass_vec_kernel(
+    const float* __restrict__ c_fp32,
+    const int16_t* __restrict__ ea,
+    const int16_t* __restrict__ eb,
+    int eb_scalar,
+    __half* __restrict__ y16_out,
+    int16_t* __restrict__ e_inv_out,
+    int64_t M,
+    int64_t D,
+    int target_exp) {
+  const int64_t m = static_cast<int64_t>(blockIdx.x);
+  if (m >= M) return;
+
+  const int row_base_exp =
+      static_cast<int>(__ldg(ea + m)) +
+      ((EB_PER_COL == 0) ? ((eb != nullptr) ? static_cast<int>(__ldg(eb)) : eb_scalar) : 0);
+
+  const float* row_c = c_fp32 + m * (D << 1);
+  const float4* cg4 = reinterpret_cast<const float4*>(row_c);
+  const float4* cu4 = reinterpret_cast<const float4*>(row_c + D);
+  uint2* yr2 = reinterpret_cast<uint2*>(y16_out + m * D);
+  const int64_t D4 = D >> 2;
+
+  float amax = 0.0f;
+  for (int64_t vc4 = threadIdx.x; vc4 < D4; vc4 += blockDim.x) {
+    const float4 v = eval_epilogue_act_mul_4<ACT_TYPE, EB_PER_COL>(cg4, cu4, eb, D, vc4, row_base_exp);
+    amax = fmax_finite_f4(amax, v);
+  }
+
+  __shared__ float smem[32];
+  amax = block_max_f32(amax, smem);
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (threadIdx.x == 0) {
+    e_inv_out[m] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+
+  for (int64_t vc4 = threadIdx.x; vc4 < D4; vc4 += blockDim.x) {
+    const float4 v = eval_epilogue_act_mul_4<ACT_TYPE, EB_PER_COL>(cg4, cu4, eb, D, vc4, row_base_exp);
+    yr2[vc4] = float4_ldexp_to_half4(v, shift);
+  }
+}
+
+template <int ACT_TYPE, int EB_PER_COL>
+__global__ void __launch_bounds__(256) epilogue_act_mul_pack_f32_general_kernel(
+    const float* __restrict__ c_fp32,
+    const int16_t* __restrict__ ea,
+    const int16_t* __restrict__ eb,
+    int eb_scalar,
+    __half* __restrict__ y16_out,
+    int16_t* __restrict__ e_inv_out,
+    int64_t M,
+    int64_t D,
+    int target_exp) {
+  const int64_t m = static_cast<int64_t>(blockIdx.x);
+  if (m >= M) return;
+
+  const int row_base_exp =
+      static_cast<int>(__ldg(ea + m)) +
+      ((EB_PER_COL == 0) ? ((eb != nullptr) ? static_cast<int>(__ldg(eb)) : eb_scalar) : 0);
+
+  const float* cg = c_fp32 + m * (D << 1);
+  const float* cu = cg + D;
+  __half* yr = y16_out + m * D;
+
+  float amax = 0.0f;
+  for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+    const int eg = row_base_exp + (EB_PER_COL ? static_cast<int>(__ldg(eb + d)) : 0);
+    const int eu = row_base_exp + (EB_PER_COL ? static_cast<int>(__ldg(eb + D + d)) : 0);
+    const float g = ldexpf(__ldg(cg + d), eg);
+    const float u = ldexpf(__ldg(cu + d), eu);
+    const float val = apply_act_f32<ACT_TYPE>(g) * u;
+    amax = fmax_finite_f32(amax, val);
+  }
+
+  __shared__ float smem[32];
+  amax = block_max_f32(amax, smem);
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (threadIdx.x == 0) {
+    e_inv_out[m] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+
+  for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+    const int eg = row_base_exp + (EB_PER_COL ? static_cast<int>(__ldg(eb + d)) : 0);
+    const int eu = row_base_exp + (EB_PER_COL ? static_cast<int>(__ldg(eb + D + d)) : 0);
+    const float g = ldexpf(__ldg(cg + d), eg);
+    const float u = ldexpf(__ldg(cu + d), eu);
+    const float val = apply_act_f32<ACT_TYPE>(g) * u;
+    yr[d] = __float2half_rn(ldexpf(val, shift));
+  }
+}
+
+template <int ACT_TYPE, int EB_PER_COL>
+cudaError_t launch_epilogue_act_mul_pack_f32(
+    const float* c_fp32,
+    const int16_t* ea,
+    const int16_t* eb,
+    int eb_scalar,
+    __half* y16_out,
+    int16_t* e_inv_out,
+    int64_t M,
+    int64_t D,
+    int target_exp,
+    cudaStream_t stream) {
+  const unsigned grid = static_cast<unsigned>(M);
+  const bool vec_ok =
+      ((D & 7) == 0) && is_aligned16(c_fp32) && is_aligned16(y16_out) &&
+      (EB_PER_COL == 0 || is_aligned16(eb));
+  if (vec_ok) {
+    const int64_t D8 = D >> 3;
+    if (D8 <= 256) {
+      epilogue_act_mul_pack_f32_1pass_kernel<ACT_TYPE, EB_PER_COL, 1><<<grid, 256, 0, stream>>>(
+          c_fp32, ea, eb, eb_scalar, y16_out, e_inv_out, M, D, target_exp);
+    } else if (D8 <= 512) {
+      epilogue_act_mul_pack_f32_1pass_kernel<ACT_TYPE, EB_PER_COL, 2><<<grid, 256, 0, stream>>>(
+          c_fp32, ea, eb, eb_scalar, y16_out, e_inv_out, M, D, target_exp);
+    } else {
+      epilogue_act_mul_pack_f32_2pass_vec_kernel<ACT_TYPE, EB_PER_COL><<<grid, 256, 0, stream>>>(
+          c_fp32, ea, eb, eb_scalar, y16_out, e_inv_out, M, D, target_exp);
+    }
+  } else {
+    epilogue_act_mul_pack_f32_general_kernel<ACT_TYPE, EB_PER_COL><<<grid, 256, 0, stream>>>(
+        c_fp32, ea, eb, eb_scalar, y16_out, e_inv_out, M, D, target_exp);
   }
   return cudaGetLastError();
 }
@@ -405,9 +678,11 @@ cudaError_t epilogue_ldexp_2d(
     float alpha,
     float beta,
     cudaStream_t stream,
-    int eb_scalar) {
+    int eb_scalar,
+    bool eb_is_scalar) {
   if (M < 0 || Nc < 0) return cudaErrorInvalidValue;
   if (eb != nullptr && eb_scalar != 0) return cudaErrorInvalidValue;
+  if (eb == nullptr && eb_is_scalar) return cudaErrorInvalidValue;
   if (M == 0 || Nc == 0) return cudaSuccess;
   float m_alpha = alpha;
   int e_alpha = 0;
@@ -416,19 +691,19 @@ cudaError_t epilogue_ldexp_2d(
 
   const bool vec_ok = ((Nc & 7) == 0) && (out_sn == 1) && ((out_sm & 7) == 0) &&
                       is_aligned16(out) && is_aligned16(c_fp32) &&
-                      (eb == nullptr || is_aligned16(eb)) &&
+                      (eb == nullptr || eb_is_scalar || is_aligned16(eb)) &&
                       (bias == nullptr || beta == 0.0f || bias_sn != 1 ||
                        (((bias_sm & 7) == 0) && is_aligned16(bias)));
   if (vec_ok) {
     const int64_t total8 = M * (Nc >> 3);
     const int blocks = static_cast<int>(std::min<int64_t>((total8 + 255) / 256, 4096));
     epilogue_ldexp_2d_vec_kernel<<<blocks, 256, 0, stream>>>(
-        c_fp32, ea, eb, bias, bias_sm, bias_sn, out, M, Nc, out_sm, m_alpha, beta, exp_bias);
+        c_fp32, ea, eb, bias, bias_sm, bias_sn, out, M, Nc, out_sm, m_alpha, beta, exp_bias, eb_is_scalar);
   } else {
     const int64_t total = M * Nc;
     const int blocks = static_cast<int>(std::min<int64_t>((total + 255) / 256, 4096));
     epilogue_ldexp_2d_general_kernel<<<blocks, 256, 0, stream>>>(
-        c_fp32, ea, eb, bias, bias_sm, bias_sn, out, M, Nc, out_sm, out_sn, m_alpha, beta, exp_bias);
+        c_fp32, ea, eb, bias, bias_sm, bias_sn, out, M, Nc, out_sm, out_sn, m_alpha, beta, exp_bias, eb_is_scalar);
   }
   return cudaGetLastError();
 }
@@ -446,10 +721,12 @@ cudaError_t epilogue_ldexp_2d_f32(
     int64_t out_sn,
     float alpha,
     cudaStream_t stream,
-    int eb_scalar) {
+    int eb_scalar,
+    bool eb_is_scalar) {
   if (M < 0 || Nc < 0) return cudaErrorInvalidValue;
   if (bias_bf16 != nullptr && bias_f32 != nullptr) return cudaErrorInvalidValue;
   if (eb != nullptr && eb_scalar != 0) return cudaErrorInvalidValue;
+  if (eb == nullptr && eb_is_scalar) return cudaErrorInvalidValue;
   if (c_fp32 != nullptr && c_fp32 == out_f32 && (out_sn != 1 || (M > 1 && out_sm != Nc))) {
     return cudaErrorInvalidValue;
   }
@@ -461,14 +738,59 @@ cudaError_t epilogue_ldexp_2d_f32(
 
   if (bias_bf16 != nullptr) {
     return launch_epilogue_ldexp_2d_f32<1>(
-        c_fp32, ea, eb, bias_bf16, nullptr, out_f32, M, Nc, out_sm, out_sn, m_alpha, stream, exp_bias);
+        c_fp32, ea, eb, bias_bf16, nullptr, out_f32, M, Nc, out_sm, out_sn, m_alpha, stream, exp_bias, eb_is_scalar);
   }
   if (bias_f32 != nullptr) {
     return launch_epilogue_ldexp_2d_f32<2>(
-        c_fp32, ea, eb, nullptr, bias_f32, out_f32, M, Nc, out_sm, out_sn, m_alpha, stream, exp_bias);
+        c_fp32, ea, eb, nullptr, bias_f32, out_f32, M, Nc, out_sm, out_sn, m_alpha, stream, exp_bias, eb_is_scalar);
   }
   return launch_epilogue_ldexp_2d_f32<0>(
-      c_fp32, ea, eb, nullptr, nullptr, out_f32, M, Nc, out_sm, out_sn, m_alpha, stream, exp_bias);
+      c_fp32, ea, eb, nullptr, nullptr, out_f32, M, Nc, out_sm, out_sn, m_alpha, stream, exp_bias, eb_is_scalar);
+}
+
+cudaError_t epilogue_act_mul_pack_f32(
+    const float* c_fp32,
+    const int16_t* ea,
+    const int16_t* eb,
+    int eb_len,
+    int eb_scalar,
+    __half* y16_out,
+    int16_t* e_inv_out,
+    int64_t M,
+    int64_t D,
+    int act_type,
+    int target_exp,
+    cudaStream_t stream) {
+  if (M < 0 || D < 0) return cudaErrorInvalidValue;
+  if (act_type != 0 && act_type != 1) return cudaErrorInvalidValue;
+  if (eb == nullptr) {
+    if (eb_len != 0) return cudaErrorInvalidValue;
+  } else {
+    if (eb_scalar != 0) return cudaErrorInvalidValue;
+    if (eb_len != 1 && static_cast<int64_t>(eb_len) != 2 * D) {
+      return cudaErrorInvalidValue;
+    }
+  }
+  if (M == 0) return cudaSuccess;
+  if (D == 0) {
+    return cudaMemsetAsync(e_inv_out, 0, static_cast<size_t>(M) * sizeof(int16_t), stream);
+  }
+
+  const bool per_col_eb = (eb != nullptr && eb_len != 1);
+  if (act_type == 0) {
+    if (per_col_eb) {
+      return launch_epilogue_act_mul_pack_f32<0, 1>(
+          c_fp32, ea, eb, eb_scalar, y16_out, e_inv_out, M, D, target_exp, stream);
+    }
+    return launch_epilogue_act_mul_pack_f32<0, 0>(
+        c_fp32, ea, eb, eb_scalar, y16_out, e_inv_out, M, D, target_exp, stream);
+  }
+  if (per_col_eb) {
+    return launch_epilogue_act_mul_pack_f32<1, 1>(
+        c_fp32, ea, eb, eb_scalar, y16_out, e_inv_out, M, D, target_exp, stream);
+  }
+  return launch_epilogue_act_mul_pack_f32<1, 0>(
+      c_fp32, ea, eb, eb_scalar, y16_out, e_inv_out, M, D, target_exp, stream);
 }
 
 cudaError_t epilogue_ldexp_3d(

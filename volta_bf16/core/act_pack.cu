@@ -456,6 +456,712 @@ __global__ void __launch_bounds__(256) quantize_rows_inplace_2pass_general_kerne
   }
 }
 
+// ============================================================================
+// 5. Fused RMSNorm + Pack, Fused Add+RMSNorm + Pack, Fused ActMul + Pack
+//    Strict IEEE FP32 math, BF16 intermediate rounding for exact unfused parity,
+//    exact int16_t exponent scaling (compute_scale_exp + ldexpf), 0/0 spills.
+// ============================================================================
+
+__device__ __forceinline__ float bf16x2_sum_sq(float ss, uint32_t b2_bits) {
+  const float2 f = bf16x2_bits_to_f2(b2_bits);
+  ss = fmaf(f.x, f.x, ss);
+  ss = fmaf(f.y, f.y, ss);
+  return ss;
+}
+
+__device__ __forceinline__ float bf16_u4_sum_sq(float ss, const uint4& v) {
+  ss = bf16x2_sum_sq(ss, v.x);
+  ss = bf16x2_sum_sq(ss, v.y);
+  ss = bf16x2_sum_sq(ss, v.z);
+  ss = bf16x2_sum_sq(ss, v.w);
+  return ss;
+}
+
+__device__ __forceinline__ float bf16_u4_fmax_finite(float amax, const uint4& v) {
+  amax = fmax_finite_bf16x2(amax, v.x);
+  amax = fmax_finite_bf16x2(amax, v.y);
+  amax = fmax_finite_bf16x2(amax, v.z);
+  amax = fmax_finite_bf16x2(amax, v.w);
+  return amax;
+}
+
+__device__ __forceinline__ uint4 bf16_u4_ldexp_to_half8(const uint4& v, int shift) {
+  uint4 out_v;
+  out_v.x = bf16x2_ldexp_to_half2_bits(v.x, shift);
+  out_v.y = bf16x2_ldexp_to_half2_bits(v.y, shift);
+  out_v.z = bf16x2_ldexp_to_half2_bits(v.z, shift);
+  out_v.w = bf16x2_ldexp_to_half2_bits(v.w, shift);
+  return out_v;
+}
+
+__device__ __forceinline__ uint32_t add_bf16x2_bits(uint32_t x2_bits, uint32_t r2_bits) {
+  const float2 xf = bf16x2_bits_to_f2(x2_bits);
+  const float2 rf = bf16x2_bits_to_f2(r2_bits);
+  const __nv_bfloat162 s2 = __floats2bfloat162_rn(xf.x + rf.x, xf.y + rf.y);
+  uint32_t out_bits;
+  std::memcpy(&out_bits, &s2, sizeof(out_bits));
+  return out_bits;
+}
+
+__device__ __forceinline__ uint4 add_bf16_u4(const uint4& xv, const uint4& rv) {
+  uint4 sv;
+  sv.x = add_bf16x2_bits(xv.x, rv.x);
+  sv.y = add_bf16x2_bits(xv.y, rv.y);
+  sv.z = add_bf16x2_bits(xv.z, rv.z);
+  sv.w = add_bf16x2_bits(xv.w, rv.w);
+  return sv;
+}
+
+template <bool UNIT_OFFSET>
+__device__ __forceinline__ uint32_t rmsnorm_bf16x2_bits(
+    uint32_t x2_bits, uint32_t w2_bits, float inv) {
+  const float2 xf = bf16x2_bits_to_f2(x2_bits);
+  const float2 wf = bf16x2_bits_to_f2(w2_bits);
+  const float g0 = UNIT_OFFSET ? (1.0f + wf.x) : wf.x;
+  const float g1 = UNIT_OFFSET ? (1.0f + wf.y) : wf.y;
+  const __nv_bfloat162 y2 = __floats2bfloat162_rn(xf.x * inv * g0, xf.y * inv * g1);
+  uint32_t out_bits;
+  std::memcpy(&out_bits, &y2, sizeof(out_bits));
+  return out_bits;
+}
+
+template <bool UNIT_OFFSET>
+__device__ __forceinline__ uint4 rmsnorm_bf16_u4(
+    const uint4& xv, const uint4& wv, float inv) {
+  uint4 yv;
+  yv.x = rmsnorm_bf16x2_bits<UNIT_OFFSET>(xv.x, wv.x, inv);
+  yv.y = rmsnorm_bf16x2_bits<UNIT_OFFSET>(xv.y, wv.y, inv);
+  yv.z = rmsnorm_bf16x2_bits<UNIT_OFFSET>(xv.z, wv.z, inv);
+  yv.w = rmsnorm_bf16x2_bits<UNIT_OFFSET>(xv.w, wv.w, inv);
+  return yv;
+}
+
+template <int ACT_TYPE>
+__device__ __forceinline__ uint32_t act_mul_bf16x2_bits(uint32_t g2_bits, uint32_t u2_bits) {
+  const float2 gf = bf16x2_bits_to_f2(g2_bits);
+  const float2 uf = bf16x2_bits_to_f2(u2_bits);
+  const __nv_bfloat162 y2 = __floats2bfloat162_rn(
+      apply_act_f32<ACT_TYPE>(gf.x) * uf.x,
+      apply_act_f32<ACT_TYPE>(gf.y) * uf.y);
+  uint32_t out_bits;
+  std::memcpy(&out_bits, &y2, sizeof(out_bits));
+  return out_bits;
+}
+
+template <int ACT_TYPE>
+__device__ __forceinline__ uint4 act_mul_bf16_u4(const uint4& gv, const uint4& uv) {
+  uint4 yv;
+  yv.x = act_mul_bf16x2_bits<ACT_TYPE>(gv.x, uv.x);
+  yv.y = act_mul_bf16x2_bits<ACT_TYPE>(gv.y, uv.y);
+  yv.z = act_mul_bf16x2_bits<ACT_TYPE>(gv.z, uv.z);
+  yv.w = act_mul_bf16x2_bits<ACT_TYPE>(gv.w, uv.w);
+  return yv;
+}
+
+// --- 5a. fused_rmsnorm_pack kernels ---
+
+template <bool UNIT_OFFSET, int CACHE_VECS>
+__global__ void __launch_bounds__(256) fused_rmsnorm_pack_1pass_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ weight,
+    __half* __restrict__ y16_out,
+    int16_t* __restrict__ e_inv_out,
+    int64_t M,
+    int64_t H,
+    int64_t sx0,
+    int64_t sy0,
+    float eps,
+    int target_exp) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= M) return;
+  const uint4* xr = reinterpret_cast<const uint4*>(x + row * sx0);
+  const uint4* wr = reinterpret_cast<const uint4*>(weight);
+  uint4* yr = reinterpret_cast<uint4*>(y16_out + row * sy0);
+  const int64_t H8 = H >> 3;
+  const int64_t idx0 = static_cast<int64_t>(threadIdx.x);
+
+  uint4 r0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 r1 = make_uint4(0u, 0u, 0u, 0u);
+  float ss = 0.0f;
+
+  if (idx0 < H8) {
+    r0 = __ldg(xr + idx0);
+    ss = bf16_u4_sum_sq(ss, r0);
+  }
+  if constexpr (CACHE_VECS == 2) {
+    const int64_t idx1 = idx0 + 256;
+    if (idx1 < H8) {
+      r1 = __ldg(xr + idx1);
+      ss = bf16_u4_sum_sq(ss, r1);
+    }
+  }
+
+  __shared__ float smem_sum[32];
+  __shared__ float smem_max[32];
+  const float inv = 1.0f / sqrtf(block_sum_f32(ss, smem_sum) / static_cast<float>(H) + eps);
+
+  float amax = 0.0f;
+  if (idx0 < H8) {
+    r0 = rmsnorm_bf16_u4<UNIT_OFFSET>(r0, __ldg(wr + idx0), inv);
+    amax = bf16_u4_fmax_finite(amax, r0);
+  }
+  if constexpr (CACHE_VECS == 2) {
+    const int64_t idx1 = idx0 + 256;
+    if (idx1 < H8) {
+      r1 = rmsnorm_bf16_u4<UNIT_OFFSET>(r1, __ldg(wr + idx1), inv);
+      amax = bf16_u4_fmax_finite(amax, r1);
+    }
+  }
+
+  amax = block_max_f32(amax, smem_max);
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (threadIdx.x == 0) {
+    e_inv_out[row] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+
+  if (idx0 < H8) {
+    yr[idx0] = bf16_u4_ldexp_to_half8(r0, shift);
+  }
+  if constexpr (CACHE_VECS == 2) {
+    const int64_t idx1 = idx0 + 256;
+    if (idx1 < H8) {
+      yr[idx1] = bf16_u4_ldexp_to_half8(r1, shift);
+    }
+  }
+}
+
+template <bool UNIT_OFFSET>
+__global__ void __launch_bounds__(256) fused_rmsnorm_pack_2pass_vec_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ weight,
+    __half* __restrict__ y16_out,
+    int16_t* __restrict__ e_inv_out,
+    int64_t M,
+    int64_t H,
+    int64_t sx0,
+    int64_t sy0,
+    float eps,
+    int target_exp) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= M) return;
+  const uint4* xr = reinterpret_cast<const uint4*>(x + row * sx0);
+  const uint4* wr = reinterpret_cast<const uint4*>(weight);
+  uint4* yr = reinterpret_cast<uint4*>(y16_out + row * sy0);
+  const int64_t H8 = H >> 3;
+
+  float ss = 0.0f;
+  for (int64_t i = threadIdx.x; i < H8; i += blockDim.x) {
+    ss = bf16_u4_sum_sq(ss, __ldg(xr + i));
+  }
+
+  __shared__ float smem_sum[32];
+  __shared__ float smem_max[32];
+  const float inv = 1.0f / sqrtf(block_sum_f32(ss, smem_sum) / static_cast<float>(H) + eps);
+
+  float amax = 0.0f;
+  for (int64_t i = threadIdx.x; i < H8; i += blockDim.x) {
+    const uint4 yv = rmsnorm_bf16_u4<UNIT_OFFSET>(__ldg(xr + i), __ldg(wr + i), inv);
+    amax = bf16_u4_fmax_finite(amax, yv);
+  }
+
+  amax = block_max_f32(amax, smem_max);
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (threadIdx.x == 0) {
+    e_inv_out[row] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+
+  for (int64_t i = threadIdx.x; i < H8; i += blockDim.x) {
+    const uint4 yv = rmsnorm_bf16_u4<UNIT_OFFSET>(__ldg(xr + i), __ldg(wr + i), inv);
+    yr[i] = bf16_u4_ldexp_to_half8(yv, shift);
+  }
+}
+
+template <bool UNIT_OFFSET>
+__global__ void __launch_bounds__(256) fused_rmsnorm_pack_general_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ weight,
+    __half* __restrict__ y16_out,
+    int16_t* __restrict__ e_inv_out,
+    int64_t M,
+    int64_t H,
+    int64_t sx0,
+    int64_t sy0,
+    float eps,
+    int target_exp) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= M) return;
+  const __nv_bfloat16* xr = x + row * sx0;
+  __half* yr = y16_out + row * sy0;
+
+  float ss = 0.0f;
+  for (int64_t k = threadIdx.x; k < H; k += blockDim.x) {
+    const float xf = __bfloat162float(xr[k]);
+    ss = fmaf(xf, xf, ss);
+  }
+
+  __shared__ float smem_sum[32];
+  __shared__ float smem_max[32];
+  const float inv = 1.0f / sqrtf(block_sum_f32(ss, smem_sum) / static_cast<float>(H) + eps);
+
+  float amax = 0.0f;
+  for (int64_t k = threadIdx.x; k < H; k += blockDim.x) {
+    const float xf = __bfloat162float(xr[k]);
+    const float wf = __bfloat162float(weight[k]);
+    const float g = UNIT_OFFSET ? (1.0f + wf) : wf;
+    const __nv_bfloat16 yb = __float2bfloat16_rn(xf * inv * g);
+    const float yf = __bfloat162float(yb);
+    if (is_finite_f32(yf)) amax = fmaxf(amax, fabsf(yf));
+  }
+
+  amax = block_max_f32(amax, smem_max);
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (threadIdx.x == 0) {
+    e_inv_out[row] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+
+  for (int64_t k = threadIdx.x; k < H; k += blockDim.x) {
+    const float xf = __bfloat162float(xr[k]);
+    const float wf = __bfloat162float(weight[k]);
+    const float g = UNIT_OFFSET ? (1.0f + wf) : wf;
+    const __nv_bfloat16 yb = __float2bfloat16_rn(xf * inv * g);
+    yr[k] = bf16_ldexp_to_half(yb, shift);
+  }
+}
+
+template <bool UNIT_OFFSET>
+cudaError_t launch_fused_rmsnorm_pack(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* weight,
+    __half* y16_out,
+    int16_t* e_inv_out,
+    int64_t M,
+    int64_t H,
+    int64_t sx0,
+    int64_t sy0,
+    float eps,
+    int target_exp,
+    cudaStream_t stream) {
+  const unsigned grid = static_cast<unsigned>(M);
+  const bool vec_ok =
+      ((H & 7) == 0) && is_aligned16(x) && is_aligned16(weight) && is_aligned16(y16_out) &&
+      (M <= 1 || (((sx0 & 7) == 0) && ((sy0 & 7) == 0)));
+  if (vec_ok) {
+    const int64_t H8 = H >> 3;
+    if (H8 <= 256) {
+      fused_rmsnorm_pack_1pass_kernel<UNIT_OFFSET, 1><<<grid, 256, 0, stream>>>(
+          x, weight, y16_out, e_inv_out, M, H, sx0, sy0, eps, target_exp);
+    } else if (H8 <= 512) {
+      fused_rmsnorm_pack_1pass_kernel<UNIT_OFFSET, 2><<<grid, 256, 0, stream>>>(
+          x, weight, y16_out, e_inv_out, M, H, sx0, sy0, eps, target_exp);
+    } else {
+      fused_rmsnorm_pack_2pass_vec_kernel<UNIT_OFFSET><<<grid, 256, 0, stream>>>(
+          x, weight, y16_out, e_inv_out, M, H, sx0, sy0, eps, target_exp);
+    }
+  } else {
+    fused_rmsnorm_pack_general_kernel<UNIT_OFFSET><<<grid, 256, 0, stream>>>(
+        x, weight, y16_out, e_inv_out, M, H, sx0, sy0, eps, target_exp);
+  }
+  return cudaGetLastError();
+}
+
+// --- 5b. fused_add_rmsnorm_pack kernels ---
+// Note: x and residual omit __restrict__ (and residual omits __ldg) for safe aliasing & pass 2/3 reads.
+
+template <bool UNIT_OFFSET, int CACHE_VECS>
+__global__ void __launch_bounds__(256) fused_add_rmsnorm_pack_1pass_kernel(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* residual,
+    const __nv_bfloat16* __restrict__ weight,
+    __half* __restrict__ y16_out,
+    int16_t* __restrict__ e_inv_out,
+    int64_t M,
+    int64_t H,
+    int64_t sx0,
+    int64_t sr0,
+    int64_t sy0,
+    float eps,
+    int target_exp) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= M) return;
+  const uint4* xr = reinterpret_cast<const uint4*>(x + row * sx0);
+  uint4* rr = reinterpret_cast<uint4*>(residual + row * sr0);
+  const uint4* wr = reinterpret_cast<const uint4*>(weight);
+  uint4* yr = reinterpret_cast<uint4*>(y16_out + row * sy0);
+  const int64_t H8 = H >> 3;
+  const int64_t idx0 = static_cast<int64_t>(threadIdx.x);
+
+  uint4 r0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 r1 = make_uint4(0u, 0u, 0u, 0u);
+  float ss = 0.0f;
+
+  if (idx0 < H8) {
+    r0 = add_bf16_u4(xr[idx0], rr[idx0]);
+    rr[idx0] = r0;
+    ss = bf16_u4_sum_sq(ss, r0);
+  }
+  if constexpr (CACHE_VECS == 2) {
+    const int64_t idx1 = idx0 + 256;
+    if (idx1 < H8) {
+      r1 = add_bf16_u4(xr[idx1], rr[idx1]);
+      rr[idx1] = r1;
+      ss = bf16_u4_sum_sq(ss, r1);
+    }
+  }
+
+  __shared__ float smem_sum[32];
+  __shared__ float smem_max[32];
+  const float inv = 1.0f / sqrtf(block_sum_f32(ss, smem_sum) / static_cast<float>(H) + eps);
+
+  float amax = 0.0f;
+  if (idx0 < H8) {
+    r0 = rmsnorm_bf16_u4<UNIT_OFFSET>(r0, __ldg(wr + idx0), inv);
+    amax = bf16_u4_fmax_finite(amax, r0);
+  }
+  if constexpr (CACHE_VECS == 2) {
+    const int64_t idx1 = idx0 + 256;
+    if (idx1 < H8) {
+      r1 = rmsnorm_bf16_u4<UNIT_OFFSET>(r1, __ldg(wr + idx1), inv);
+      amax = bf16_u4_fmax_finite(amax, r1);
+    }
+  }
+
+  amax = block_max_f32(amax, smem_max);
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (threadIdx.x == 0) {
+    e_inv_out[row] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+
+  if (idx0 < H8) {
+    yr[idx0] = bf16_u4_ldexp_to_half8(r0, shift);
+  }
+  if constexpr (CACHE_VECS == 2) {
+    const int64_t idx1 = idx0 + 256;
+    if (idx1 < H8) {
+      yr[idx1] = bf16_u4_ldexp_to_half8(r1, shift);
+    }
+  }
+}
+
+template <bool UNIT_OFFSET>
+__global__ void __launch_bounds__(256) fused_add_rmsnorm_pack_2pass_vec_kernel(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* residual,
+    const __nv_bfloat16* __restrict__ weight,
+    __half* __restrict__ y16_out,
+    int16_t* __restrict__ e_inv_out,
+    int64_t M,
+    int64_t H,
+    int64_t sx0,
+    int64_t sr0,
+    int64_t sy0,
+    float eps,
+    int target_exp) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= M) return;
+  const uint4* xr = reinterpret_cast<const uint4*>(x + row * sx0);
+  uint4* rr = reinterpret_cast<uint4*>(residual + row * sr0);
+  const uint4* wr = reinterpret_cast<const uint4*>(weight);
+  uint4* yr = reinterpret_cast<uint4*>(y16_out + row * sy0);
+  const int64_t H8 = H >> 3;
+
+  float ss = 0.0f;
+  for (int64_t i = threadIdx.x; i < H8; i += blockDim.x) {
+    const uint4 sv = add_bf16_u4(xr[i], rr[i]);
+    rr[i] = sv;
+    ss = bf16_u4_sum_sq(ss, sv);
+  }
+
+  __shared__ float smem_sum[32];
+  __shared__ float smem_max[32];
+  const float inv = 1.0f / sqrtf(block_sum_f32(ss, smem_sum) / static_cast<float>(H) + eps);
+
+  float amax = 0.0f;
+  for (int64_t i = threadIdx.x; i < H8; i += blockDim.x) {
+    const uint4 yv = rmsnorm_bf16_u4<UNIT_OFFSET>(rr[i], __ldg(wr + i), inv);
+    amax = bf16_u4_fmax_finite(amax, yv);
+  }
+
+  amax = block_max_f32(amax, smem_max);
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (threadIdx.x == 0) {
+    e_inv_out[row] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+
+  for (int64_t i = threadIdx.x; i < H8; i += blockDim.x) {
+    const uint4 yv = rmsnorm_bf16_u4<UNIT_OFFSET>(rr[i], __ldg(wr + i), inv);
+    yr[i] = bf16_u4_ldexp_to_half8(yv, shift);
+  }
+}
+
+template <bool UNIT_OFFSET>
+__global__ void __launch_bounds__(256) fused_add_rmsnorm_pack_general_kernel(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* residual,
+    const __nv_bfloat16* __restrict__ weight,
+    __half* __restrict__ y16_out,
+    int16_t* __restrict__ e_inv_out,
+    int64_t M,
+    int64_t H,
+    int64_t sx0,
+    int64_t sr0,
+    int64_t sy0,
+    float eps,
+    int target_exp) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= M) return;
+  const __nv_bfloat16* xr = x + row * sx0;
+  __nv_bfloat16* rr = residual + row * sr0;
+  __half* yr = y16_out + row * sy0;
+
+  float ss = 0.0f;
+  for (int64_t k = threadIdx.x; k < H; k += blockDim.x) {
+    const __nv_bfloat16 sb = __float2bfloat16_rn(__bfloat162float(xr[k]) + __bfloat162float(rr[k]));
+    rr[k] = sb;
+    const float sf = __bfloat162float(sb);
+    ss = fmaf(sf, sf, ss);
+  }
+
+  __shared__ float smem_sum[32];
+  __shared__ float smem_max[32];
+  const float inv = 1.0f / sqrtf(block_sum_f32(ss, smem_sum) / static_cast<float>(H) + eps);
+
+  float amax = 0.0f;
+  for (int64_t k = threadIdx.x; k < H; k += blockDim.x) {
+    const float sf = __bfloat162float(rr[k]);
+    const float wf = __bfloat162float(weight[k]);
+    const float g = UNIT_OFFSET ? (1.0f + wf) : wf;
+    const __nv_bfloat16 yb = __float2bfloat16_rn(sf * inv * g);
+    const float yf = __bfloat162float(yb);
+    if (is_finite_f32(yf)) amax = fmaxf(amax, fabsf(yf));
+  }
+
+  amax = block_max_f32(amax, smem_max);
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (threadIdx.x == 0) {
+    e_inv_out[row] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+
+  for (int64_t k = threadIdx.x; k < H; k += blockDim.x) {
+    const float sf = __bfloat162float(rr[k]);
+    const float wf = __bfloat162float(weight[k]);
+    const float g = UNIT_OFFSET ? (1.0f + wf) : wf;
+    const __nv_bfloat16 yb = __float2bfloat16_rn(sf * inv * g);
+    yr[k] = bf16_ldexp_to_half(yb, shift);
+  }
+}
+
+template <bool UNIT_OFFSET>
+cudaError_t launch_fused_add_rmsnorm_pack(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* residual,
+    const __nv_bfloat16* weight,
+    __half* y16_out,
+    int16_t* e_inv_out,
+    int64_t M,
+    int64_t H,
+    int64_t sx0,
+    int64_t sr0,
+    int64_t sy0,
+    float eps,
+    int target_exp,
+    cudaStream_t stream) {
+  const unsigned grid = static_cast<unsigned>(M);
+  const bool vec_ok =
+      ((H & 7) == 0) && is_aligned16(x) && is_aligned16(residual) &&
+      is_aligned16(weight) && is_aligned16(y16_out) &&
+      (M <= 1 || (((sx0 & 7) == 0) && ((sr0 & 7) == 0) && ((sy0 & 7) == 0)));
+  if (vec_ok) {
+    const int64_t H8 = H >> 3;
+    if (H8 <= 256) {
+      fused_add_rmsnorm_pack_1pass_kernel<UNIT_OFFSET, 1><<<grid, 256, 0, stream>>>(
+          x, residual, weight, y16_out, e_inv_out, M, H, sx0, sr0, sy0, eps, target_exp);
+    } else if (H8 <= 512) {
+      fused_add_rmsnorm_pack_1pass_kernel<UNIT_OFFSET, 2><<<grid, 256, 0, stream>>>(
+          x, residual, weight, y16_out, e_inv_out, M, H, sx0, sr0, sy0, eps, target_exp);
+    } else {
+      fused_add_rmsnorm_pack_2pass_vec_kernel<UNIT_OFFSET><<<grid, 256, 0, stream>>>(
+          x, residual, weight, y16_out, e_inv_out, M, H, sx0, sr0, sy0, eps, target_exp);
+    }
+  } else {
+    fused_add_rmsnorm_pack_general_kernel<UNIT_OFFSET><<<grid, 256, 0, stream>>>(
+        x, residual, weight, y16_out, e_inv_out, M, H, sx0, sr0, sy0, eps, target_exp);
+  }
+  return cudaGetLastError();
+}
+
+// --- 5c. fused_act_mul_pack kernels ---
+
+template <int ACT_TYPE, int CACHE_VECS>
+__global__ void __launch_bounds__(256) fused_act_mul_pack_1pass_kernel(
+    const __nv_bfloat16* __restrict__ gate_up,
+    __half* __restrict__ y16_out,
+    int16_t* __restrict__ e_inv_out,
+    int64_t M,
+    int64_t D,
+    int64_t sx0,
+    int64_t sy0,
+    int target_exp) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= M) return;
+  const uint4* gr = reinterpret_cast<const uint4*>(gate_up + row * sx0);
+  const uint4* ur = reinterpret_cast<const uint4*>(gate_up + row * sx0 + D);
+  uint4* yr = reinterpret_cast<uint4*>(y16_out + row * sy0);
+  const int64_t D8 = D >> 3;
+  const int64_t idx0 = static_cast<int64_t>(threadIdx.x);
+
+  uint4 r0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 r1 = make_uint4(0u, 0u, 0u, 0u);
+  float amax = 0.0f;
+
+  if (idx0 < D8) {
+    r0 = act_mul_bf16_u4<ACT_TYPE>(__ldg(gr + idx0), __ldg(ur + idx0));
+    amax = bf16_u4_fmax_finite(amax, r0);
+  }
+  if constexpr (CACHE_VECS == 2) {
+    const int64_t idx1 = idx0 + 256;
+    if (idx1 < D8) {
+      r1 = act_mul_bf16_u4<ACT_TYPE>(__ldg(gr + idx1), __ldg(ur + idx1));
+      amax = bf16_u4_fmax_finite(amax, r1);
+    }
+  }
+
+  __shared__ float smem[32];
+  amax = block_max_f32(amax, smem);
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (threadIdx.x == 0) {
+    e_inv_out[row] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+
+  if (idx0 < D8) {
+    yr[idx0] = bf16_u4_ldexp_to_half8(r0, shift);
+  }
+  if constexpr (CACHE_VECS == 2) {
+    const int64_t idx1 = idx0 + 256;
+    if (idx1 < D8) {
+      yr[idx1] = bf16_u4_ldexp_to_half8(r1, shift);
+    }
+  }
+}
+
+template <int ACT_TYPE>
+__global__ void __launch_bounds__(256) fused_act_mul_pack_2pass_vec_kernel(
+    const __nv_bfloat16* __restrict__ gate_up,
+    __half* __restrict__ y16_out,
+    int16_t* __restrict__ e_inv_out,
+    int64_t M,
+    int64_t D,
+    int64_t sx0,
+    int64_t sy0,
+    int target_exp) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= M) return;
+  const uint4* gr = reinterpret_cast<const uint4*>(gate_up + row * sx0);
+  const uint4* ur = reinterpret_cast<const uint4*>(gate_up + row * sx0 + D);
+  uint4* yr = reinterpret_cast<uint4*>(y16_out + row * sy0);
+  const int64_t D8 = D >> 3;
+
+  float amax = 0.0f;
+  for (int64_t i = threadIdx.x; i < D8; i += blockDim.x) {
+    const uint4 yv = act_mul_bf16_u4<ACT_TYPE>(__ldg(gr + i), __ldg(ur + i));
+    amax = bf16_u4_fmax_finite(amax, yv);
+  }
+
+  __shared__ float smem[32];
+  amax = block_max_f32(amax, smem);
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (threadIdx.x == 0) {
+    e_inv_out[row] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+
+  for (int64_t i = threadIdx.x; i < D8; i += blockDim.x) {
+    const uint4 yv = act_mul_bf16_u4<ACT_TYPE>(__ldg(gr + i), __ldg(ur + i));
+    yr[i] = bf16_u4_ldexp_to_half8(yv, shift);
+  }
+}
+
+template <int ACT_TYPE>
+__global__ void __launch_bounds__(256) fused_act_mul_pack_general_kernel(
+    const __nv_bfloat16* __restrict__ gate_up,
+    __half* __restrict__ y16_out,
+    int16_t* __restrict__ e_inv_out,
+    int64_t M,
+    int64_t D,
+    int64_t sx0,
+    int64_t sy0,
+    int target_exp) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= M) return;
+  const __nv_bfloat16* gr = gate_up + row * sx0;
+  const __nv_bfloat16* ur = gr + D;
+  __half* yr = y16_out + row * sy0;
+
+  float amax = 0.0f;
+  for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+    const float gf = __bfloat162float(gr[d]);
+    const float uf = __bfloat162float(ur[d]);
+    const __nv_bfloat16 yb = __float2bfloat16_rn(apply_act_f32<ACT_TYPE>(gf) * uf);
+    const float yf = __bfloat162float(yb);
+    if (is_finite_f32(yf)) amax = fmaxf(amax, fabsf(yf));
+  }
+
+  __shared__ float smem[32];
+  amax = block_max_f32(amax, smem);
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (threadIdx.x == 0) {
+    e_inv_out[row] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+
+  for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+    const float gf = __bfloat162float(gr[d]);
+    const float uf = __bfloat162float(ur[d]);
+    const __nv_bfloat16 yb = __float2bfloat16_rn(apply_act_f32<ACT_TYPE>(gf) * uf);
+    yr[d] = bf16_ldexp_to_half(yb, shift);
+  }
+}
+
+template <int ACT_TYPE>
+cudaError_t launch_fused_act_mul_pack(
+    const __nv_bfloat16* gate_up,
+    __half* y16_out,
+    int16_t* e_inv_out,
+    int64_t M,
+    int64_t D,
+    int64_t sx0,
+    int64_t sy0,
+    int target_exp,
+    cudaStream_t stream) {
+  const unsigned grid = static_cast<unsigned>(M);
+  const bool vec_ok =
+      ((D & 7) == 0) && is_aligned16(gate_up) && is_aligned16(y16_out) &&
+      (M <= 1 || (((sx0 & 7) == 0) && ((sy0 & 7) == 0)));
+  if (vec_ok) {
+    const int64_t D8 = D >> 3;
+    if (D8 <= 256) {
+      fused_act_mul_pack_1pass_kernel<ACT_TYPE, 1><<<grid, 256, 0, stream>>>(
+          gate_up, y16_out, e_inv_out, M, D, sx0, sy0, target_exp);
+    } else if (D8 <= 512) {
+      fused_act_mul_pack_1pass_kernel<ACT_TYPE, 2><<<grid, 256, 0, stream>>>(
+          gate_up, y16_out, e_inv_out, M, D, sx0, sy0, target_exp);
+    } else {
+      fused_act_mul_pack_2pass_vec_kernel<ACT_TYPE><<<grid, 256, 0, stream>>>(
+          gate_up, y16_out, e_inv_out, M, D, sx0, sy0, target_exp);
+    }
+  } else {
+    fused_act_mul_pack_general_kernel<ACT_TYPE><<<grid, 256, 0, stream>>>(
+        gate_up, y16_out, e_inv_out, M, D, sx0, sy0, target_exp);
+  }
+  return cudaGetLastError();
+}
+
 }  // namespace
 
 // ============================================================================
@@ -603,6 +1309,88 @@ cudaError_t quantize_rows_inplace(
         active_rows_ptr, target_exp);
   }
   return cudaGetLastError();
+}
+
+cudaError_t fused_rmsnorm_pack(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* weight,
+    __half* y16_out,
+    int16_t* e_inv_out,
+    int64_t M,
+    int64_t H,
+    int64_t sx0,
+    int64_t sy0,
+    float eps,
+    bool unit_offset,
+    int target_exp,
+    cudaStream_t stream) {
+  if (M < 0 || H < 0) return cudaErrorInvalidValue;
+  if (M > 1 && sy0 < H) return cudaErrorInvalidValue;
+  if (M == 0) return cudaSuccess;
+  if (H == 0) {
+    return cudaMemsetAsync(e_inv_out, 0, static_cast<size_t>(M) * sizeof(int16_t), stream);
+  }
+  if (unit_offset) {
+    return launch_fused_rmsnorm_pack<true>(
+        x, weight, y16_out, e_inv_out, M, H, sx0, sy0, eps, target_exp, stream);
+  }
+  return launch_fused_rmsnorm_pack<false>(
+      x, weight, y16_out, e_inv_out, M, H, sx0, sy0, eps, target_exp, stream);
+}
+
+cudaError_t fused_add_rmsnorm_pack(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* residual,
+    const __nv_bfloat16* weight,
+    __half* y16_out,
+    int16_t* e_inv_out,
+    int64_t M,
+    int64_t H,
+    int64_t sx0,
+    int64_t sr0,
+    int64_t sy0,
+    float eps,
+    bool unit_offset,
+    int target_exp,
+    cudaStream_t stream) {
+  if (M < 0 || H < 0) return cudaErrorInvalidValue;
+  if (M > 1 && (sr0 < H || sy0 < H)) return cudaErrorInvalidValue;
+  if (M == 0) return cudaSuccess;
+  if (H == 0) {
+    return cudaMemsetAsync(e_inv_out, 0, static_cast<size_t>(M) * sizeof(int16_t), stream);
+  }
+  if (unit_offset) {
+    return launch_fused_add_rmsnorm_pack<true>(
+        x, residual, weight, y16_out, e_inv_out, M, H, sx0, sr0, sy0, eps, target_exp, stream);
+  }
+  return launch_fused_add_rmsnorm_pack<false>(
+      x, residual, weight, y16_out, e_inv_out, M, H, sx0, sr0, sy0, eps, target_exp, stream);
+}
+
+cudaError_t fused_act_mul_pack(
+    const __nv_bfloat16* gate_up,
+    __half* y16_out,
+    int16_t* e_inv_out,
+    int64_t M,
+    int64_t D,
+    int64_t sx0,
+    int64_t sy0,
+    int act_type,
+    int target_exp,
+    cudaStream_t stream) {
+  if (M < 0 || D < 0) return cudaErrorInvalidValue;
+  if (act_type != 0 && act_type != 1) return cudaErrorInvalidValue;
+  if (M > 1 && sy0 < D) return cudaErrorInvalidValue;
+  if (M == 0) return cudaSuccess;
+  if (D == 0) {
+    return cudaMemsetAsync(e_inv_out, 0, static_cast<size_t>(M) * sizeof(int16_t), stream);
+  }
+  if (act_type == 0) {
+    return launch_fused_act_mul_pack<0>(
+        gate_up, y16_out, e_inv_out, M, D, sx0, sy0, target_exp, stream);
+  }
+  return launch_fused_act_mul_pack<1>(
+      gate_up, y16_out, e_inv_out, M, D, sx0, sy0, target_exp, stream);
 }
 
 }  // namespace core

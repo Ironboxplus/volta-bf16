@@ -247,3 +247,59 @@ def epilogue_ldexp_f32(
     """Exact FP32 ldexp epilogue: ldexp(c_fp32 * alpha, ea + eb) + bias (BF16 or FP32 bias)."""
     ext()
     return torch.ops.volta_bf16.epilogue_ldexp_f32(c_fp32, ea, eb, bias, float(alpha), int(eb_scalar))
+
+
+def fused_rmsnorm_pack(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    unit_offset: bool = False,
+    target_exp: int = TARGET_EXP,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused BF16 RMSNorm + exact int16-exponent FP16 row packing."""
+    ext()
+    return torch.ops.volta_bf16.fused_rmsnorm_pack(
+        x, weight, float(eps), bool(unit_offset), int(target_exp)
+    )
+
+
+def fused_add_rmsnorm_pack(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    unit_offset: bool = False,
+    target_exp: int = TARGET_EXP,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused in-place residual add + BF16 RMSNorm + exact int16-exponent FP16 row packing."""
+    ext()
+    return torch.ops.volta_bf16.fused_add_rmsnorm_pack(
+        x, residual, weight, float(eps), bool(unit_offset), int(target_exp)
+    )
+
+
+def fused_act_mul_pack(
+    gate_up: torch.Tensor,
+    act_type: int = 0,
+    target_exp: int = TARGET_EXP,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused gated activation (0=SiLU, 1=GeLU-tanh) on BF16 [M, 2*D] + FP16 row packing."""
+    ext()
+    return torch.ops.volta_bf16.fused_act_mul_pack(
+        gate_up, int(act_type), int(target_exp)
+    )
+
+
+def epilogue_act_mul_pack_f32(
+    c_fp32: torch.Tensor,
+    ea: torch.Tensor,
+    eb: torch.Tensor | None = None,
+    eb_scalar: int = 0,
+    act_type: int = 0,
+    target_exp: int = TARGET_EXP,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused FP32 GEMM ldexp epilogue + gated activation (0=SiLU, 1=GeLU-tanh) + FP16 row packing."""
+    ext()
+    return torch.ops.volta_bf16.epilogue_act_mul_pack_f32(
+        c_fp32, ea, eb, int(eb_scalar), int(act_type), int(target_exp)
+    )

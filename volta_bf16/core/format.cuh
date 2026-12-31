@@ -376,6 +376,23 @@ __device__ __forceinline__ float block_max_f32(float v, float* smem) {
 }
 
 // Precondition: blockDim.x must be a multiple of 32 and <= 1024; smem must hold >= 32 elements.
+__device__ __forceinline__ float block_sum_f32(float v, float* smem) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int nwarps = blockDim.x >> 5;
+  v = warp_sum_f32(v);
+  if (lane == 0) smem[warp] = v;
+  __syncthreads();
+  float out = (threadIdx.x < nwarps) ? smem[lane] : 0.f;
+  if (warp == 0) {
+    out = warp_sum_f32(out);
+    if (lane == 0) smem[0] = out;
+  }
+  __syncthreads();
+  return smem[0];
+}
+
+// Precondition: blockDim.x must be a multiple of 32 and <= 1024; smem must hold >= 32 elements.
 __device__ __forceinline__ int block_max_i32(int v, int* smem) {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -484,6 +501,27 @@ __device__ __forceinline__ uint4 unpack_e2m1x8_to_half8(uint32_t p4) {
   out.z = unpack_e2m1x2_to_half2_bits((p4 >> 16) & 0xFFu);
   out.w = unpack_e2m1x2_to_half2_bits((p4 >> 24) & 0xFFu);
   return out;
+}
+
+// Strict IEEE FP32 gated-MLP activations (0 = SiLU, 1 = GeLU-tanh matching PyTorch/vLLM).
+__device__ __forceinline__ float silu_f32(float x) {
+  return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float gelu_tanh_f32(float x) {
+  constexpr float kBeta = 0.7978845608028654f;  // sqrt(2 / pi)
+  constexpr float kKappa = 0.044715f;
+  const float x3 = x * x * x;
+  return 0.5f * x * (1.0f + tanhf(kBeta * (x + kKappa * x3)));
+}
+
+template <int ACT_TYPE>
+__device__ __forceinline__ float apply_act_f32(float x) {
+  if constexpr (ACT_TYPE == 0) {
+    return silu_f32(x);
+  } else {
+    return gelu_tanh_f32(x);
+  }
 }
 
 #endif  // defined(__CUDACC__)

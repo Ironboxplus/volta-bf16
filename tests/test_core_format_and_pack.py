@@ -560,6 +560,26 @@ def test_meta_fake_tensors_for_new_ops():
     out_f32_m = torch.ops.volta_bf16.epilogue_ldexp_f32(cm, eam, None, None, 1.0, -5)
     assert out_f32_m.shape == (16, 32) and out_f32_m.dtype == torch.float32
 
+    wm_norm = torch.empty((64,), device="meta", dtype=torch.bfloat16)
+    rm_y16, rm_e = torch.ops.volta_bf16.fused_rmsnorm_pack(xm, wm_norm, 1e-6, False, 15)
+    assert rm_y16.shape == (16, 64) and rm_y16.dtype == torch.float16
+    assert rm_e.shape == (16,) and rm_e.dtype == torch.int16
+
+    res_m = torch.empty((16, 64), device="meta", dtype=torch.bfloat16)
+    arm_y16, arm_e = torch.ops.volta_bf16.fused_add_rmsnorm_pack(xm, res_m, wm_norm, 1e-6, True, 15)
+    assert arm_y16.shape == (16, 64) and arm_y16.dtype == torch.float16
+    assert arm_e.shape == (16,) and arm_e.dtype == torch.int16
+
+    gu_m = torch.empty((16, 128), device="meta", dtype=torch.bfloat16)
+    am_y16, am_e = torch.ops.volta_bf16.fused_act_mul_pack(gu_m, 0, 15)
+    assert am_y16.shape == (16, 64) and am_y16.dtype == torch.float16
+    assert am_e.shape == (16,) and am_e.dtype == torch.int16
+
+    c2d_m = torch.empty((16, 128), device="meta", dtype=torch.float32)
+    ep_y16, ep_e = torch.ops.volta_bf16.epilogue_act_mul_pack_f32(c2d_m, eam, None, -3, 1, 15)
+    assert ep_y16.shape == (16, 64) and ep_y16.dtype == torch.float16
+    assert ep_e.shape == (16,) and ep_e.dtype == torch.int16
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_pack_neg_zero_all_nan_all_inf_and_subnormal_2pow_minus17_vs_minus18():
@@ -1309,3 +1329,374 @@ def test_audit_and_convert_groups_gt_65535_and_128_multi_cta():
     shift128 = (-ew128.cpu().to(torch.int32))[:, None]
     ref_fp16_128 = torch.ldexp(x128.cpu().double(), shift128).float().to(torch.float16)
     assert torch.equal(buf128.cpu().view(torch.uint16), ref_fp16_128.view(torch.uint16))
+
+
+def _ref_rmsnorm_bf16(x: torch.Tensor, weight: torch.Tensor, eps: float, unit_offset: bool) -> torch.Tensor:
+    xf = x.float()
+    var = (xf * xf).mean(dim=-1, keepdim=True)
+    inv = 1.0 / torch.sqrt(var + eps)
+    g = (1.0 + weight.float()) if unit_offset else weight.float()
+    return (xf * inv * g).bfloat16()
+
+
+def _ref_act_mul_f32(g: torch.Tensor, u: torch.Tensor, act_type: int) -> torch.Tensor:
+    if act_type == 0:
+        act = g / (1.0 + torch.exp(-g))
+    else:
+        act = torch.nn.functional.gelu(g, approximate="tanh")
+    return act * u
+
+
+def _ref_pack_f32_rows(v_f32: torch.Tensor, target_exp: int = 15) -> tuple[torch.Tensor, torch.Tensor]:
+    finite = torch.isfinite(v_f32)
+    fin_abs = torch.where(finite, v_f32.abs(), torch.zeros_like(v_f32))
+    amax = fin_abs.amax(dim=-1)
+    has_nz = amax > 0
+    safe_amax = torch.where(has_nz, amax, torch.ones_like(amax))
+    _, frexp_e = torch.frexp(safe_amax)
+    e_inv = torch.where(has_nz, frexp_e.to(torch.int32) - target_exp, torch.zeros_like(frexp_e, dtype=torch.int32))
+    y16 = torch.ldexp(v_f32.double(), (-e_inv)[:, None]).float().to(torch.float16)
+    return y16, e_inv.to(torch.int16)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fused_rmsnorm_pack_bitwise_unit_offset_shapes_and_extremes():
+    volta_bf16._ext.ext()
+    torch.manual_seed(140)
+    eps = 1e-6
+
+    # 1. Exact-sum structured rows across H in {128, 2560, 4096, 8192, 131} + unit_offset False/True:
+    #    bitwise identical to unfused rmsnorm(BF16) -> quantize_rows(BF16).
+    for H in (128, 2560, 4096, 8192, 131):
+        M = 12
+        # Integer-quarter BF16 values have exact FP32 sum-of-squares independent of reduction order
+        x = (torch.randint(-8, 9, (M, H), device="cuda", dtype=torch.int32).float() * 0.25).bfloat16()
+        # Inject extreme / edge rows
+        x[0, :] = 0.0                                  # all-zero row
+        x[1, :] = 1e20                                 # extreme 1e20 (xf*xf overflows FP32 -> inv=0)
+        x[2, :] = 1e-20                                # extreme 1e-20 (y_bf16 ~ 1e-17, sub-FP16 -> int16 exp)
+        x[3, :] = 1.0                                  # normal uniform row
+        x[4, 0] = float("nan")                         # NaN in input row
+        w = torch.randn((H,), device="cuda", dtype=torch.bfloat16)
+
+        for unit_offset in (False, True):
+            y16, e_inv = volta_bf16.fused_rmsnorm_pack(x, w, eps=eps, unit_offset=unit_offset, target_exp=15)
+            y_bf16_ref = _ref_rmsnorm_bf16(x, w, eps=eps, unit_offset=unit_offset)
+            y16_ref, e_ref = volta_bf16.quantize_rows(y_bf16_ref, 15)
+
+            assert y16.shape == (M, H) and y16.dtype == torch.float16
+            assert e_inv.shape == (M,) and e_inv.dtype == torch.int16
+            assert torch.equal(e_inv, e_ref), f"H={H}, unit_offset={unit_offset}: e_inv mismatch"
+            assert torch.equal(y16.view(torch.uint16), y16_ref.view(torch.uint16)), (
+                f"H={H}, unit_offset={unit_offset}: bitwise y16 mismatch"
+            )
+            # Row 2 (x=1e-20) must preserve non-zero finite values via negative int16 exponent
+            assert int(e_inv[2].item()) < -50
+            assert torch.isfinite(y16[2]).all() and (y16[2].abs().max() > 0)
+            # Row 4 (NaN) must produce e_inv=0 and NaN output
+            assert int(e_inv[4].item()) == 0 and torch.isnan(y16[4]).all()
+
+    # 2. Extreme weight scaling (1e20 and 1e-20) & single NaN in weight (finite amax ignores NaN)
+    for w_scale in (1e20, 1e-20):
+        x = torch.ones((4, 256), device="cuda", dtype=torch.bfloat16)
+        w = torch.full((256,), w_scale, device="cuda", dtype=torch.bfloat16)
+        w[7] = float("nan")
+        y16, e_inv = volta_bf16.fused_rmsnorm_pack(x, w, eps=eps, unit_offset=False, target_exp=15)
+        y_bf16_ref = _ref_rmsnorm_bf16(x, w, eps=eps, unit_offset=False)
+        y16_ref, e_ref = volta_bf16.quantize_rows(y_bf16_ref, 15)
+        assert torch.equal(e_inv, e_ref)
+        assert torch.isnan(y16[:, 7]).all()
+        assert torch.isfinite(y16[:, 0]).all() and (y16[:, 0].abs() > 0).all()
+        assert torch.equal(y16[:, 8:].view(torch.uint16), y16_ref[:, 8:].view(torch.uint16))
+
+    # 3. Random Gaussian inputs across all paths + non-contiguous padded row stride
+    for H in (128, 2560, 4096, 8192, 131):
+        full = torch.randn((16, H + 16), device="cuda", dtype=torch.bfloat16)
+        sub = full[:, 1 : 1 + H]  # unaligned base ptr + padded stride0
+        w = torch.randn((H,), device="cuda", dtype=torch.bfloat16)
+        for src in (full[:, :H].contiguous(), sub):
+            y16, e_inv = volta_bf16.fused_rmsnorm_pack(src, w, eps=eps, unit_offset=True, target_exp=15)
+            y_bf16_ref = _ref_rmsnorm_bf16(src, w, eps=eps, unit_offset=True)
+            y16_ref, e_ref = volta_bf16.quantize_rows(y_bf16_ref, 15)
+            # Reconstructed BF16 matches unfused within <= 1 BF16 ULP (FP32 variance sum-order tolerance)
+            got_f = torch.ldexp(y16.double(), e_inv.to(torch.int32)[:, None]).float()
+            ref_f = torch.ldexp(y16_ref.double(), e_ref.to(torch.int32)[:, None]).float()
+            torch.testing.assert_close(got_f, ref_f, rtol=1e-2, atol=1e-5)
+
+    # 4. Empty M=0 and H=0 edge cases + invalid target_exp
+    w64 = torch.ones((64,), device="cuda", dtype=torch.bfloat16)
+    y_m0, e_m0 = volta_bf16.fused_rmsnorm_pack(torch.empty((0, 64), device="cuda", dtype=torch.bfloat16), w64)
+    assert y_m0.shape == (0, 64) and e_m0.shape == (0,)
+    y_h0, e_h0 = volta_bf16.fused_rmsnorm_pack(
+        torch.empty((4, 0), device="cuda", dtype=torch.bfloat16),
+        torch.empty((0,), device="cuda", dtype=torch.bfloat16),
+    )
+    assert y_h0.shape == (4, 0) and (e_h0 == 0).all()
+    with pytest.raises(RuntimeError, match="target_exp"):
+        volta_bf16.fused_rmsnorm_pack(torch.ones((2, 64), device="cuda", dtype=torch.bfloat16), w64, target_exp=1001)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fused_add_rmsnorm_pack_inplace_residual_and_parity():
+    volta_bf16._ext.ext()
+    torch.manual_seed(150)
+    eps = 1e-6
+
+    for H in (128, 2560, 4096, 8192, 131):
+        M = 10
+        x = (torch.randint(-6, 7, (M, H), device="cuda", dtype=torch.int32).float() * 0.25).bfloat16()
+        res0 = (torch.randint(-6, 7, (M, H), device="cuda", dtype=torch.int32).float() * 0.25).bfloat16()
+        x[0, :] = 0.0
+        res0[0, :] = 0.0
+        x[1, :] = 1e-20
+        res0[1, :] = 1e-20
+        x[2, 3] = float("nan")
+        w = torch.randn((H,), device="cuda", dtype=torch.bfloat16)
+
+        for unit_offset in (False, True):
+            res = res0.clone()
+            ver0 = res._version
+            y16, e_inv = volta_bf16.fused_add_rmsnorm_pack(
+                x, res, w, eps=eps, unit_offset=unit_offset, target_exp=15
+            )
+            assert res._version == ver0 + 1
+
+            # 1. In-place residual update must be bitwise identical to bf16(x + res0)
+            #    (canonical NaN payload may differ: __floats2bfloat162_rn emits 0x7FFF vs PyTorch 0x7FC0)
+            res_ref = (x.float() + res0.float()).bfloat16()
+            assert torch.equal(torch.isnan(res), torch.isnan(res_ref)), (
+                f"H={H}, unit_offset={unit_offset}: residual NaN mask mismatch"
+            )
+            fin_mask = ~torch.isnan(res_ref)
+            assert torch.equal(res.view(torch.int16)[fin_mask], res_ref.view(torch.int16)[fin_mask]), (
+                f"H={H}, unit_offset={unit_offset}: residual update mismatch"
+            )
+
+            # 2. Packed (y16, e_inv) must be bitwise identical to fused_rmsnorm_pack(res_ref)
+            #    AND to unfused rmsnorm(res_ref) -> quantize_rows
+            y16_from_norm, e_from_norm = volta_bf16.fused_rmsnorm_pack(
+                res_ref, w, eps=eps, unit_offset=unit_offset, target_exp=15
+            )
+            assert torch.equal(e_inv, e_from_norm)
+            assert torch.equal(torch.isnan(y16), torch.isnan(y16_from_norm))
+            y_fin = ~torch.isnan(y16_from_norm)
+            assert torch.equal(y16.view(torch.int16)[y_fin], y16_from_norm.view(torch.int16)[y_fin])
+
+            y_bf16_ref = _ref_rmsnorm_bf16(res_ref, w, eps=eps, unit_offset=unit_offset)
+            y16_ref, e_ref = volta_bf16.quantize_rows(y_bf16_ref, 15)
+            assert torch.equal(e_inv, e_ref)
+            assert torch.equal(torch.isnan(y16), torch.isnan(y16_ref))
+            y_ref_fin = ~torch.isnan(y16_ref)
+            assert torch.equal(y16.view(torch.int16)[y_ref_fin], y16_ref.view(torch.int16)[y_ref_fin])
+
+    # Padded residual stride must NOT clobber padding columns
+    full_res = torch.full((8, 144), 99.0, device="cuda", dtype=torch.bfloat16)
+    sub_res = full_res[:, :128]
+    x_sub = torch.randn((8, 128), device="cuda", dtype=torch.bfloat16)
+    w_sub = torch.randn((128,), device="cuda", dtype=torch.bfloat16)
+    sub_res_orig = sub_res.clone()
+    y16_s, e_s = volta_bf16.fused_add_rmsnorm_pack(x_sub, sub_res, w_sub, eps=eps, unit_offset=False)
+    assert (full_res[:, 128:] == 99.0).all()
+    assert torch.equal(sub_res.view(torch.uint16), (x_sub.float() + sub_res_orig.float()).bfloat16().view(torch.uint16))
+    y16_check, e_check = volta_bf16.fused_rmsnorm_pack(sub_res, w_sub, eps=eps, unit_offset=False)
+    assert torch.equal(e_s, e_check) and torch.equal(y16_s.view(torch.uint16), y16_check.view(torch.uint16))
+
+    # Reject requires_grad=True on in-place residual
+    req_grad = torch.randn((4, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with pytest.raises(RuntimeError, match="requires_grad"):
+        volta_bf16.fused_add_rmsnorm_pack(
+            torch.randn((4, 64), device="cuda", dtype=torch.bfloat16),
+            req_grad,
+            torch.ones((64,), device="cuda", dtype=torch.bfloat16),
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fused_act_mul_pack_silu_gelu_shapes_and_extremes():
+    volta_bf16._ext.ext()
+    torch.manual_seed(160)
+
+    for D in (128, 2048, 4096, 9728, 10240, 131):
+        M = 8
+        gate_up = torch.randn((M, 2 * D), device="cuda", dtype=torch.bfloat16) * 2.0
+        gate_up[0, :] = 0.0
+        gate_up[1, :D] = 1e20
+        gate_up[1, D:] = 1.0
+        gate_up[2, :D] = 1e-20
+        gate_up[2, D:] = 1.0
+        gate_up[3, 5] = float("nan")
+
+        for act_type in (0, 1):
+            y16, e_inv = volta_bf16.fused_act_mul_pack(gate_up, act_type=act_type, target_exp=15)
+            assert y16.shape == (M, D) and y16.dtype == torch.float16
+            assert e_inv.shape == (M,) and e_inv.dtype == torch.int16
+
+            g_f32 = gate_up[:, :D].float()
+            u_f32 = gate_up[:, D:].float()
+            act_bf16_ref = _ref_act_mul_f32(g_f32, u_f32, act_type).bfloat16()
+            y16_ref, e_ref = volta_bf16.quantize_rows(act_bf16_ref, 15)
+
+            assert torch.equal(e_inv, e_ref), f"D={D}, act_type={act_type}: e_inv mismatch"
+            assert torch.equal(y16.view(torch.uint16), y16_ref.view(torch.uint16)), (
+                f"D={D}, act_type={act_type}: bitwise y16 mismatch"
+            )
+            assert int(e_inv[1].item()) > 40 and torch.isfinite(y16[1]).all()
+            assert int(e_inv[2].item()) < -50 and torch.isfinite(y16[2]).all() and (y16[2].abs().max() > 0)
+            assert torch.isnan(y16[3, 5]) and torch.isfinite(y16[3, 0])
+
+    # Validation checks
+    with pytest.raises(RuntimeError):
+        volta_bf16.fused_act_mul_pack(torch.ones((4, 15), device="cuda", dtype=torch.bfloat16), act_type=0)
+    with pytest.raises(RuntimeError):
+        volta_bf16.fused_act_mul_pack(torch.ones((4, 16), device="cuda", dtype=torch.bfloat16), act_type=2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_epilogue_act_mul_pack_f32_all_modes_extremes_and_graph():
+    volta_bf16._ext.ext()
+    torch.manual_seed(170)
+
+    # 1. All D in {128, 2048, 4096, 9728, 10240, 131} x act_type in {0, 1} x eb_len in {0, 1, 2*D}
+    for D in (128, 2048, 4096, 9728, 10240, 131):
+        M = 6
+        c = torch.randn((M, 2 * D), device="cuda", dtype=torch.float32)
+        ea = torch.randint(-12, 12, (M,), device="cuda", dtype=torch.int16)
+        eb_scalar = -7
+        eb_dev1 = torch.tensor([eb_scalar], device="cuda", dtype=torch.int16)
+        eb_per_col = torch.randint(-10, 10, (2 * D,), device="cuda", dtype=torch.int16)
+
+        for act_type in (0, 1):
+            # Mode A: eb_len == 0 (host eb_scalar) and Mode B: eb_len == 1 (device scalar *eb) must match bitwise!
+            y_s, e_s = volta_bf16.epilogue_act_mul_pack_f32(c, ea, None, eb_scalar=eb_scalar, act_type=act_type)
+            y_d1, e_d1 = volta_bf16.epilogue_act_mul_pack_f32(c, ea, eb_dev1, eb_scalar=0, act_type=act_type)
+            assert y_s.shape == (M, D) and y_s.dtype == torch.float16
+            assert e_s.shape == (M,) and e_s.dtype == torch.int16
+            assert torch.equal(e_s, e_d1)
+            assert torch.equal(y_s.view(torch.uint16), y_d1.view(torch.uint16))
+
+            # Exact FP32 reference parity (bitwise on e_inv and y16)
+            exp_s = ea.to(torch.int32)[:, None] + eb_scalar
+            g_s = torch.ldexp(c[:, :D].double(), exp_s).float()
+            u_s = torch.ldexp(c[:, D:].double(), exp_s).float()
+            val_s = _ref_act_mul_f32(g_s, u_s, act_type)
+            y_ref_s, e_ref_s = _ref_pack_f32_rows(val_s, target_exp=15)
+            assert torch.equal(e_s, e_ref_s), f"D={D}, act={act_type}: scalar mode e_inv mismatch"
+            assert torch.equal(y_s.view(torch.uint16), y_ref_s.view(torch.uint16)), (
+                f"D={D}, act={act_type}: scalar mode y16 mismatch"
+            )
+
+            # Mode C: eb_len == 2*D (per-row weight exponent)
+            y_c, e_c = volta_bf16.epilogue_act_mul_pack_f32(c, ea, eb_per_col, eb_scalar=0, act_type=act_type)
+            exp_g = ea.to(torch.int32)[:, None] + eb_per_col[:D].to(torch.int32)[None, :]
+            exp_u = ea.to(torch.int32)[:, None] + eb_per_col[D:].to(torch.int32)[None, :]
+            g_c = torch.ldexp(c[:, :D].double(), exp_g).float()
+            u_c = torch.ldexp(c[:, D:].double(), exp_u).float()
+            val_c = _ref_act_mul_f32(g_c, u_c, act_type)
+            y_ref_c, e_ref_c = _ref_pack_f32_rows(val_c, target_exp=15)
+            assert torch.equal(e_c, e_ref_c), f"D={D}, act={act_type}: per-col e_inv mismatch"
+            assert torch.equal(y_c.view(torch.uint16), y_ref_c.view(torch.uint16)), (
+                f"D={D}, act={act_type}: per-col y16 mismatch"
+            )
+
+            # Cross-check against unfused BF16 pipeline: epilogue_ldexp -> act_mul -> quantize_rows
+            # (unfused path incurs 2 extra BF16 truncations + wide row dynamic range; compare normalized per-row)
+            unfused_gu = volta_bf16.epilogue_ldexp(c, ea, eb_per_col, None, 1.0, 0.0, 0)
+            unfused_y16, unfused_e = volta_bf16.fused_act_mul_pack(unfused_gu, act_type=act_type)
+            got_val = torch.ldexp(y_c.double(), e_c.to(torch.int32)[:, None]).float()
+            unf_val = torch.ldexp(unfused_y16.double(), unfused_e.to(torch.int32)[:, None]).float()
+            row_scale = got_val.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
+            torch.testing.assert_close(got_val / row_scale, unf_val / row_scale, rtol=2e-2, atol=2e-2)
+            cos = torch.nn.functional.cosine_similarity(got_val.flatten(), unf_val.flatten(), dim=0)
+            assert float(cos.item()) > 0.9999
+
+    # 2. Extreme 1e25 * 1e-25 cancellation (ZERO overflow / underflow!)
+    M, K, D = 8, 64, 256
+    a = torch.full((M, K), 1e25, device="cuda", dtype=torch.bfloat16)
+    w = torch.full((2 * D, K), 1e-25, device="cuda", dtype=torch.bfloat16)
+    a16, ea, la = volta_bf16.pack_rows_audit(a, 15)
+    w16, ew, lw = volta_bf16.pack_tensor_audit(w, 15)
+    assert int(la.item()) == 0 and int(lw.item()) == 0
+    c_ext = a16.float() @ w16.float().t()
+
+    for act_type in (0, 1):
+        # Test both device scalar ew (eb_len=1) and host eb_scalar (eb_len=0)
+        y_ext_d1, e_ext_d1 = volta_bf16.epilogue_act_mul_pack_f32(c_ext, ea, ew, eb_scalar=0, act_type=act_type)
+        y_ext_s, e_ext_s = volta_bf16.epilogue_act_mul_pack_f32(
+            c_ext, ea, None, eb_scalar=int(ew.item()), act_type=act_type
+        )
+        assert torch.isfinite(y_ext_d1).all()
+        assert torch.equal(e_ext_d1, e_ext_s)
+        assert torch.equal(y_ext_d1.view(torch.uint16), y_ext_s.view(torch.uint16))
+        deq = torch.ldexp(y_ext_d1.double(), e_ext_d1.to(torch.int32)[:, None]).float()
+        exact_gu = float(a[0, 0].double().item() * w[0, 0].double().item() * K)
+        expected = float(_ref_act_mul_f32(torch.tensor(exact_gu), torch.tensor(exact_gu), act_type).item())
+        torch.testing.assert_close(deq, torch.full_like(deq, expected), rtol=2e-3, atol=1e-4)
+
+    # 3. Also verify epilogue_ldexp & epilogue_ldexp_f32 accept 1-element device scalar eb (vec & general)
+    for N_sc in (128, 131):
+        c_sc = torch.randn((16, N_sc), device="cuda", dtype=torch.float32)
+        ea_sc = torch.randint(-20, 20, (16,), device="cuda", dtype=torch.int16)
+        eb_1 = torch.tensor([-9], device="cuda", dtype=torch.int16)
+        out_bf_d1 = volta_bf16.epilogue_ldexp(c_sc, ea_sc, eb_1, None, 1.0, 0.0, 0)
+        out_bf_s = volta_bf16.epilogue_ldexp(c_sc, ea_sc, None, None, 1.0, 0.0, -9)
+        assert torch.equal(out_bf_d1.view(torch.uint16), out_bf_s.view(torch.uint16))
+        out_f32_d1 = volta_bf16.epilogue_ldexp_f32(c_sc, ea_sc, eb_1, None, 1.0, 0)
+        out_f32_s = volta_bf16.epilogue_ldexp_f32(c_sc, ea_sc, None, None, 1.0, -9)
+        assert torch.equal(out_f32_d1, out_f32_s)
+    c_sc = torch.randn((16, 128), device="cuda", dtype=torch.float32)
+    ea_sc = torch.randint(-20, 20, (16,), device="cuda", dtype=torch.int16)
+    eb_1 = torch.tensor([-9], device="cuda", dtype=torch.int16)
+
+    # 4. Zero host sync + CUDA Graph capture & replay (all 3 eb_len modes + fused_rmsnorm/add/act_mul)
+    g_c = torch.randn((16, 2 * 2048), device="cuda", dtype=torch.float32)
+    g_ea = torch.randint(-10, 10, (16,), device="cuda", dtype=torch.int16)
+    g_eb1 = torch.tensor([-5], device="cuda", dtype=torch.int16)
+    g_x = torch.randn((16, 2048), device="cuda", dtype=torch.bfloat16)
+    g_res = torch.randn((16, 2048), device="cuda", dtype=torch.bfloat16)
+    g_w = torch.randn((2048,), device="cuda", dtype=torch.bfloat16)
+
+    # Warmup
+    _ = volta_bf16.epilogue_act_mul_pack_f32(g_c, g_ea, g_eb1, 0, 0, 15)
+    _ = volta_bf16.fused_rmsnorm_pack(g_x, g_w)
+    torch.cuda.synchronize()
+
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        _ = volta_bf16.epilogue_act_mul_pack_f32(g_c, g_ea, g_eb1, 0, 0, 15)
+        _ = volta_bf16.fused_rmsnorm_pack(g_x, g_w)
+        _ = volta_bf16.fused_add_rmsnorm_pack(g_x, g_res, g_w)
+        _ = volta_bf16.fused_act_mul_pack(torch.randn((16, 4096), device="cuda", dtype=torch.bfloat16))
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    torch.cuda.synchronize()
+
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            _ = volta_bf16.epilogue_act_mul_pack_f32(g_c, g_ea, g_eb1, 0, 1, 15)
+    torch.cuda.current_stream().wait_stream(s)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gy, ge = volta_bf16.epilogue_act_mul_pack_f32(g_c, g_ea, g_eb1, 0, 1, 15)
+
+    fresh_c = torch.randn_like(g_c) * 3.0
+    fresh_ea = torch.randint(-8, 8, (16,), device="cuda", dtype=torch.int16)
+    g_c.copy_(fresh_c)
+    g_ea.copy_(fresh_ea)
+    g_eb1.fill_(-11)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    ref_gy, ref_ge = volta_bf16.epilogue_act_mul_pack_f32(fresh_c, fresh_ea, g_eb1, 0, 1, 15)
+    assert torch.equal(ge, ref_ge)
+    assert torch.equal(gy.view(torch.uint16), ref_gy.view(torch.uint16))
+
+    # 5. Validation checks
+    with pytest.raises(RuntimeError, match="mutually exclusive"):
+        volta_bf16.epilogue_act_mul_pack_f32(c_sc, ea_sc, eb_1, eb_scalar=3)
+    with pytest.raises(RuntimeError):
+        volta_bf16.epilogue_act_mul_pack_f32(torch.ones((4, 15), device="cuda", dtype=torch.float32), ea_sc[:4])
+    with pytest.raises(RuntimeError):
+        volta_bf16.epilogue_act_mul_pack_f32(c_sc, ea_sc, None, eb_scalar=0, act_type=5)
