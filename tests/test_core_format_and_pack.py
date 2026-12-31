@@ -28,10 +28,20 @@ def _load_sass_audit():
 
 def test_core_headers_have_zero_pytorch_includes():
     core_dir = REPO_ROOT / "volta_bf16" / "core"
-    assert (core_dir / "format.cuh").is_file()
-    assert (core_dir / "kernels.cuh").is_file()
-    assert (core_dir / "kernels.cu").is_file()
+    assert not (core_dir / "kernels.cu").exists(), "Legacy monolithic kernels.cu must be split and removed"
     assert not (REPO_ROOT / "volta_bf16" / "csrc").exists(), "Legacy volta_bf16/csrc/ must be removed"
+
+    expected_files = [
+        core_dir / "format.cuh",
+        core_dir / "kernels.cuh",
+        core_dir / "train_kernels.cuh",
+        core_dir / "pack.cu",
+        core_dir / "act_pack.cu",
+        core_dir / "epilogue.cu",
+        core_dir / "train_kernels.cu",
+    ]
+    for path in expected_files:
+        assert path.is_file(), f"Missing split core file: {path}"
 
     forbidden = [
         "<ATen/",
@@ -43,10 +53,26 @@ def test_core_headers_have_zero_pytorch_includes():
         "mma.sync.aligned.m16n8k8",
         "IMMA",
     ]
-    for path in (core_dir / "format.cuh", core_dir / "kernels.cuh", core_dir / "kernels.cu"):
+    for path in expected_files:
         text = path.read_text(encoding="utf-8")
         for token in forbidden:
             assert token not in text, f"Forbidden token {token!r} found in {path}"
+
+    format_text = (core_dir / "format.cuh").read_text(encoding="utf-8")
+    required_helpers = [
+        "kBf16ZeroRowExp",
+        "bf16_pow2_f32",
+        "bf16_ldexp_3step",
+        "bf16_u4_max_abs",
+        "bf16_u4_scan_max_and_nf",
+        "bf16_combine_max_nf",
+        "bf16_packed_to_row_exp",
+        "bf16_u4_scale_single_mul",
+        "bf16_prepare_cold_scale",
+        "bf16x2_ldexp_to_half2_bits",
+    ]
+    for sym in required_helpers:
+        assert sym in format_text, f"Missing numeric primitive {sym!r} in format.cuh"
 
 
 def test_sass_audit_ptxas_and_sass_parsers():
@@ -520,6 +546,20 @@ def test_meta_fake_tensors_for_new_ops():
     out_m = torch.ops.volta_bf16.epilogue_ldexp(cm, eam, None, None, 1.0, 0.0, -5)
     assert out_m.shape == (16, 32) and out_m.dtype == torch.bfloat16
 
+    ew_m, loss_m, err_m, nf_m = torch.ops.volta_bf16.audit_groups_ro(xm, 16, 15)
+    assert ew_m.shape == (16,) and ew_m.dtype == torch.int16
+    assert loss_m.shape == (1,) and loss_m.dtype == torch.int64
+    assert err_m.shape == (1,) and err_m.dtype == torch.float32
+    assert nf_m.shape == (1,) and nf_m.dtype == torch.int32
+
+    torch.ops.volta_bf16.convert_groups_inplace(xm, ew_m)
+
+    ei_m = torch.ops.volta_bf16.quantize_rows_inplace(xm, None, 15)
+    assert ei_m.shape == (16,) and ei_m.dtype == torch.int16
+
+    out_f32_m = torch.ops.volta_bf16.epilogue_ldexp_f32(cm, eam, None, None, 1.0, -5)
+    assert out_f32_m.shape == (16, 32) and out_f32_m.dtype == torch.float32
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_pack_neg_zero_all_nan_all_inf_and_subnormal_2pow_minus17_vs_minus18():
@@ -706,3 +746,294 @@ def test_pack_inplace_version_bump_reuse_nosync_graph_and_validation():
         volta_bf16.unpack_fp16_embedding(w16_ok, exp_cpu, idx_cuda)
     with pytest.raises(RuntimeError):
         volta_bf16.unpack_fp16_embedding(w16_ok, exp_cuda, idx_cpu)
+
+
+def _ref_audit_groups(x: torch.Tensor, num_groups: int, target_exp: int = 15):
+    """Exact CPU reference for grouped BF16->FP16 read-only audit."""
+    x_cpu = x.detach().cpu().contiguous()
+    if num_groups == 0:
+        return torch.empty((0,), dtype=torch.int16), 0, 0.0, 0
+    group_elems = x_cpu.numel() // num_groups
+    if group_elems == 0:
+        return torch.zeros((num_groups,), dtype=torch.int16), 0, 0.0, 0
+    xg = x_cpu.view(num_groups, group_elems)
+    xf = xg.float()
+    finite = torch.isfinite(xf)
+    has_nf = int((~finite).any().item())
+    abs_fin = torch.where(finite, xf.abs(), torch.zeros_like(xf))
+    amax = abs_fin.amax(dim=1)
+    has_nz = amax > 0
+    safe_amax = torch.where(has_nz, amax, torch.ones_like(amax))
+    _, frexp_e = torch.frexp(safe_amax)
+    ew = torch.where(has_nz, frexp_e.to(torch.int32) - target_exp, torch.zeros_like(frexp_e, dtype=torch.int32))
+    ew_i16 = ew.to(torch.int16)
+
+    shift = (-ew).to(torch.int32)[:, None]
+    y16 = torch.ldexp(xf.double(), shift).float().to(torch.float16)
+    recon = torch.ldexp(y16.double(), (-shift)).float().to(torch.bfloat16)
+    mismatch = (~finite) | (recon.view(torch.uint16) != xg.view(torch.uint16))
+    loss_count = int(mismatch.sum().item())
+    fin_mismatch = finite & (recon.view(torch.uint16) != xg.view(torch.uint16))
+    if fin_mismatch.any():
+        max_abs_err = float((xf[fin_mismatch] - recon.float()[fin_mismatch]).abs().max().item())
+    else:
+        max_abs_err = 0.0
+    return ew_i16, loss_count, max_abs_err, has_nf
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_audit_groups_ro_all_modes_exact_and_non_mutating():
+    volta_bf16._ext.ext()
+    torch.manual_seed(70)
+
+    # 1. All 4 grouping modes + multi-CTA large G=1 & G=E + unaligned group_elems
+    cases = [
+        ("G=1 2D", torch.randn((64, 256), device="cuda", dtype=torch.bfloat16), 1),
+        ("G=1 large multi-CTA", torch.randn((16384, 512), device="cuda", dtype=torch.bfloat16), 1),
+        ("G=E 3D experts", torch.randn((8, 32, 128), device="cuda", dtype=torch.bfloat16), 8),
+        ("G=E large multi-CTA", torch.randn((4, 512, 256), device="cuda", dtype=torch.bfloat16), 4),
+        ("G=R 2D rows", torch.randn((128, 256), device="cuda", dtype=torch.bfloat16), 128),
+        ("G=R large", torch.randn((4096, 128), device="cuda", dtype=torch.bfloat16), 4096),
+        ("G=E*R 3D expert-rows", torch.randn((4, 32, 128), device="cuda", dtype=torch.bfloat16), 128),
+        ("G=1 unaligned small", torch.randn((1, 131), device="cuda", dtype=torch.bfloat16), 1),
+        ("G=1 unaligned multi-CTA", torch.randn((1, 70003), device="cuda", dtype=torch.bfloat16), 1),
+        ("G=R unaligned", torch.randn((19, 131), device="cuda", dtype=torch.bfloat16), 19),
+    ]
+    for label, x, g in cases:
+        orig_bits = x.view(torch.uint16).clone()
+        ver0 = x._version
+        ew, loss_c, max_err, has_nf = torch.ops.volta_bf16.audit_groups_ro(x, g, 15)
+        # Strictly read-only: bitwise unmodified & version counter untouched
+        assert torch.equal(x.view(torch.uint16), orig_bits), f"{label}: input mutated!"
+        assert x._version == ver0, f"{label}: version counter bumped!"
+        ref_ew, ref_loss, ref_err, ref_nf = _ref_audit_groups(x, g, 15)
+        assert torch.equal(ew.cpu(), ref_ew), f"{label}: ew mismatch"
+        assert int(loss_c.item()) == ref_loss, f"{label}: loss_count mismatch"
+        assert float(max_err.item()) == ref_err, f"{label}: max_abs_err mismatch"
+        assert int(has_nf.item()) == ref_nf, f"{label}: has_nonfinite mismatch"
+
+    # 2. Lossy case verifying exact loss_count AND exact max_abs_err (both 1-CTA & multi-CTA)
+    for shape, g in (((8, 128), 8), ((1, 80000), 1)):
+        x_lossy = torch.full(shape, 1e20, device="cuda", dtype=torch.bfloat16)
+        x_lossy.view(-1)[3] = 1.25
+        x_lossy.view(-1)[17] = -3.5
+        orig_bits = x_lossy.view(torch.uint16).clone()
+        ew, loss_c, max_err, has_nf = torch.ops.volta_bf16.audit_groups_ro(x_lossy, g, 15)
+        assert torch.equal(x_lossy.view(torch.uint16), orig_bits)
+        ref_ew, ref_loss, ref_err, ref_nf = _ref_audit_groups(x_lossy, g, 15)
+        assert torch.equal(ew.cpu(), ref_ew)
+        assert int(loss_c.item()) == ref_loss == 2
+        assert float(max_err.item()) == ref_err == 3.5
+        assert int(has_nf.item()) == 0
+
+    # 3. NaN / +Inf / -Inf detection (both 1-CTA and multi-CTA) + finite error not polluted
+    for shape, g in (((8, 64), 8), ((1, 70000), 1)):
+        x_nf = torch.full(shape, 1e20, device="cuda", dtype=torch.bfloat16)
+        x_nf.view(-1)[0] = float("nan")
+        x_nf.view(-1)[5] = float("inf")
+        x_nf.view(-1)[9] = float("-inf")
+        x_nf.view(-1)[11] = 2.5  # finite underflow error = 2.5
+        orig_bits = x_nf.view(torch.uint16).clone()
+        ew, loss_c, max_err, has_nf = torch.ops.volta_bf16.audit_groups_ro(x_nf, g, 15)
+        assert torch.equal(x_nf.view(torch.uint16), orig_bits)
+        ref_ew, ref_loss, ref_err, ref_nf = _ref_audit_groups(x_nf, g, 15)
+        assert torch.equal(ew.cpu(), ref_ew)
+        assert int(loss_c.item()) == ref_loss == 4
+        assert float(max_err.item()) == ref_err == 2.5
+        assert int(has_nf.item()) == 1
+
+    # 4. Zero groups & empty tensors
+    x_zero = torch.zeros((16, 64), device="cuda", dtype=torch.bfloat16)
+    x_zero[3, :] = 4.0
+    ew_z, l_z, e_z, nf_z = torch.ops.volta_bf16.audit_groups_ro(x_zero, 16, 15)
+    ref_ew_z, ref_l_z, ref_e_z, ref_nf_z = _ref_audit_groups(x_zero, 16, 15)
+    assert torch.equal(ew_z.cpu(), ref_ew_z)
+    assert int(l_z.item()) == ref_l_z == 0 and float(e_z.item()) == 0.0 and int(nf_z.item()) == 0
+
+    x_empty0 = torch.empty((0, 64), device="cuda", dtype=torch.bfloat16)
+    ew0, l0, e0, nf0 = torch.ops.volta_bf16.audit_groups_ro(x_empty0, 0, 15)
+    assert ew0.shape == (0,) and int(l0.item()) == 0 and float(e0.item()) == 0.0 and int(nf0.item()) == 0
+
+    x_empty_ge = torch.empty((8, 0), device="cuda", dtype=torch.bfloat16)
+    ew_ge, l_ge, e_ge, nf_ge = torch.ops.volta_bf16.audit_groups_ro(x_empty_ge, 8, 15)
+    assert ew_ge.shape == (8,) and (ew_ge == 0).all()
+    assert int(l_ge.item()) == 0 and float(e_ge.item()) == 0.0 and int(nf_ge.item()) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_convert_groups_inplace_bitwise_all_modes():
+    volta_bf16._ext.ext()
+    torch.manual_seed(80)
+
+    cases = [
+        ("G=1 2D", (64, 256), 1),
+        ("G=1 large 16384x512", (16384, 512), 1),
+        ("G=E 3D experts", (8, 32, 128), 8),
+        ("G=R 2D rows", (128, 256), 128),
+        ("G=R large 4096x128", (4096, 128), 4096),
+        ("G=E*R 3D expert-rows", (4, 32, 128), 128),
+        ("G=1 unaligned", (1, 70003), 1),
+        ("G=R unaligned", (73, 131), 73),
+    ]
+    for label, shape, g in cases:
+        src = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+        ew, loss_c, _, _ = torch.ops.volta_bf16.audit_groups_ro(src, g, 15)
+        assert int(loss_c.item()) == 0
+        buf = src.clone()
+        ver0 = buf._version
+        torch.ops.volta_bf16.convert_groups_inplace(buf, ew)
+        assert buf._version == ver0 + 1
+
+        # Exact FP32/FP64 reference
+        src_g = src.cpu().view(g, -1)
+        shift = (-ew.cpu().to(torch.int32))[:, None]
+        ref_fp16 = torch.ldexp(src_g.double(), shift).float().to(torch.float16).view(shape)
+        assert torch.equal(buf.cpu().view(torch.uint16), ref_fp16.view(torch.uint16)), f"{label}: bitwise mismatch"
+
+    # Reject requires_grad=True
+    req_grad = torch.randn((8, 16), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    ew_dummy = torch.zeros((1,), device="cuda", dtype=torch.int16)
+    with pytest.raises(RuntimeError, match="requires_grad"):
+        torch.ops.volta_bf16.convert_groups_inplace(req_grad, ew_dummy)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_quantize_rows_inplace_parity_active_rows_and_graph():
+    volta_bf16._ext.ext()
+    torch.manual_seed(90)
+
+    # 1. Bitwise parity vs quantize_rows across K (1-pass <=2048, 1-pass <=4096, 2-pass >4096, unaligned)
+    for K in (128, 768, 2048, 4096, 8192, 131):
+        R = 37
+        x = torch.randn((R, K), device="cuda", dtype=torch.bfloat16)
+        x[0, :] = 0.0
+        x[1, :] = 1e35
+        x[2, :] = 2.0**-133
+        x[3, 0] = float("nan")
+        x[3, 1] = 3.5
+
+        y_ref, e_ref = torch.ops.volta_bf16.quantize_rows(x, 15)
+        buf = x.clone()
+        ver0 = buf._version
+        e_ip = torch.ops.volta_bf16.quantize_rows_inplace(buf, None, 15)
+        assert buf._version == ver0 + 1
+        assert torch.equal(e_ip, e_ref), f"K={K}: e_inv mismatch"
+        assert torch.equal(buf.view(torch.uint16), y_ref.view(torch.uint16)), f"K={K}: FP16 bits mismatch"
+
+    # 2. Padded stride0 > K (aligned and unaligned base ptr) without clobbering padding columns
+    full = torch.randn((16, 80), device="cuda", dtype=torch.bfloat16)
+    full[:, 0] = 11.5
+    full[:, 65:] = -23.25
+    sub = full[:, 1:65]
+    y_sub_ref, e_sub_ref = torch.ops.volta_bf16.quantize_rows(sub, 15)
+    e_sub_ip = torch.ops.volta_bf16.quantize_rows_inplace(sub, None, 15)
+    assert torch.equal(e_sub_ip, e_sub_ref)
+    assert torch.equal(sub.view(torch.uint16), y_sub_ref.view(torch.uint16))
+    assert (full[:, 0] == 11.5).all() and (full[:, 65:] == -23.25).all()
+
+    # 3. active_rows_ptr leaves rows >= active_rows 100% bitwise untouched even when filled with NaN
+    for K in (256, 4096, 8192, 131):
+        max_rows = 24
+        active = 9
+        x = torch.randn((max_rows, K), device="cuda", dtype=torch.bfloat16)
+        # Fill inactive rows with distinct non-canonical NaN bit patterns (0x7FC1..0x7FFF)
+        nan_bits = (0x7FC1 + (torch.arange(K, device="cuda", dtype=torch.int32) % 30)).to(torch.uint16)
+        x[active:, :].view(torch.uint16).copy_(nan_bits.unsqueeze(0).expand(max_rows - active, K))
+        inactive_orig = x[active:, :].view(torch.uint16).clone()
+
+        y_act_ref, e_act_ref = torch.ops.volta_bf16.quantize_rows(x[:active], 15)
+        active_t = torch.tensor([active], device="cuda", dtype=torch.int32)
+        buf = x.clone()
+        e_ip = torch.ops.volta_bf16.quantize_rows_inplace(buf, active_t, 15)
+
+        assert torch.equal(e_ip[:active], e_act_ref), f"K={K}: active e_inv mismatch"
+        assert torch.equal(buf[:active].view(torch.uint16), y_act_ref.view(torch.uint16)), f"K={K}: active bits mismatch"
+        assert torch.equal(buf[active:].view(torch.uint16), inactive_orig), f"K={K}: inactive NaN rows clobbered!"
+
+    # 4. Overlapping strided tensor must be rejected
+    base = torch.randn((1024,), device="cuda", dtype=torch.bfloat16)
+    overlap = base.as_strided((8, 64), (16, 1))
+    with pytest.raises(RuntimeError):
+        torch.ops.volta_bf16.quantize_rows_inplace(overlap, None, 15)
+
+    # 5. CUDA Graph capture & replay with dynamic GPU active_rows_ptr
+    max_rows, K = 32, 2048
+    g_buf = torch.randn((max_rows, K), device="cuda", dtype=torch.bfloat16)
+    g_active = torch.tensor([5], device="cuda", dtype=torch.int32)
+
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            _ = torch.ops.volta_bf16.quantize_rows_inplace(g_buf, g_active, 15)
+    torch.cuda.current_stream().wait_stream(s)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        g_e = torch.ops.volta_bf16.quantize_rows_inplace(g_buf, g_active, 15)
+
+    for dyn_active in (0, 7, 19):
+        fresh = torch.randn((max_rows, K), device="cuda", dtype=torch.bfloat16)
+        fresh[dyn_active:, :] = float("nan")
+        tail_bits = fresh[dyn_active:, :].view(torch.uint16).clone()
+        g_buf.copy_(fresh)
+        g_active.fill_(dyn_active)
+        g.replay()
+        torch.cuda.synchronize()
+        if dyn_active > 0:
+            y_r, e_r = torch.ops.volta_bf16.quantize_rows(fresh[:dyn_active], 15)
+            assert torch.equal(g_e[:dyn_active], e_r)
+            assert torch.equal(g_buf[:dyn_active].view(torch.uint16), y_r.view(torch.uint16))
+        assert torch.equal(g_buf[dyn_active:].view(torch.uint16), tail_bits)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_epilogue_ldexp_f32_exact_biases_and_extreme_range():
+    volta_bf16._ext.ext()
+    torch.manual_seed(100)
+
+    for M, N in ((32, 128), (17, 131)):
+        c = torch.randn((M, N), device="cuda", dtype=torch.float32)
+        ea = torch.randint(-30, 30, (M,), device="cuda", dtype=torch.int16)
+        eb = torch.randint(-30, 30, (N,), device="cuda", dtype=torch.int16)
+        bias_bf16 = torch.randn((N,), device="cuda", dtype=torch.bfloat16)
+        bias_f32 = torch.randn((N,), device="cuda", dtype=torch.float32)
+
+        for alpha in (1.0, 0.375):
+            # 1. eb_rows + no bias, bf16 bias, f32 bias
+            for bias in (None, bias_bf16, bias_f32):
+                out = torch.ops.volta_bf16.epilogue_ldexp_f32(c, ea, eb, bias, alpha, 0)
+                assert out.dtype == torch.float32 and out.shape == (M, N)
+                exp_sum = ea.to(torch.int32)[:, None] + eb.to(torch.int32)[None, :]
+                ref = torch.ldexp((c * alpha).double(), exp_sum).float()
+                if bias is not None:
+                    ref = ref + bias.float()[None, :]
+                assert torch.equal(out, ref), f"Mismatch for M={M}, N={N}, alpha={alpha}, bias={bias.dtype if bias is not None else None}"
+
+            # 2. eb_scalar + f32 bias
+            eb_scalar = -13
+            out_s = torch.ops.volta_bf16.epilogue_ldexp_f32(c, ea, None, bias_f32, alpha, eb_scalar)
+            exp_sum_s = ea.to(torch.int32)[:, None] + eb_scalar
+            ref_s = torch.ldexp((c * alpha).double(), exp_sum_s).float() + bias_f32[None, :]
+            assert torch.equal(out_s, ref_s)
+
+    # 3. Extreme range: 1e35 * 1e-35 = 1.0 (summed over K=64 -> ~64.0) exact in FP32
+    M, K, N = 16, 64, 128
+    a = torch.full((M, K), 1e35, device="cuda", dtype=torch.bfloat16)
+    w = torch.full((N, K), 1e-35, device="cuda", dtype=torch.bfloat16)
+    a16, ea, la = torch.ops.volta_bf16.pack_rows_audit(a, 15)
+    w16, ew, lw = torch.ops.volta_bf16.pack_tensor_audit(w, 15)
+    assert int(la.item()) == 0 and int(lw.item()) == 0
+    c_fp32 = a16.float() @ w16.float().t()
+    out = torch.ops.volta_bf16.epilogue_ldexp_f32(c_fp32, ea, None, None, 1.0, int(ew.item()))
+    assert out.dtype == torch.float32 and torch.isfinite(out).all()
+    exact_val = float(a[0, 0].double().item() * w[0, 0].double().item() * K)
+    expected = torch.full((M, N), exact_val, device="cuda", dtype=torch.float32)
+    assert torch.equal(out, expected)
+
+    # 4. Mutually exclusive eb and eb_scalar rejected
+    c_small = torch.randn((4, 8), device="cuda", dtype=torch.float32)
+    ea_small = torch.zeros((4,), device="cuda", dtype=torch.int16)
+    eb_small = torch.zeros((8,), device="cuda", dtype=torch.int16)
+    with pytest.raises(RuntimeError, match="mutually exclusive"):
+        torch.ops.volta_bf16.epilogue_ldexp_f32(c_small, ea_small, eb_small, None, 1.0, 5)

@@ -163,13 +163,17 @@ def ext():
         from torch.utils.cpp_extension import load
 
         sources = [
-            _CORE / "kernels.cu",
+            _CORE / "pack.cu",
+            _CORE / "act_pack.cu",
+            _CORE / "epilogue.cu",
+            _CORE / "train_kernels.cu",
             _TORCH / "volta_bf16_ops.cpp",
             _SM75 / "gemm_sm75.cu",
         ]
         headers = [
             _CORE / "format.cuh",
             _CORE / "kernels.cuh",
+            _CORE / "train_kernels.cuh",
             _TORCH / "sm75_gemm.h",
         ]
         tag = _source_hash(sources + headers)

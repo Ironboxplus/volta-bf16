@@ -208,3 +208,42 @@ def unpack_fp16_embedding(
     """Restore bit-exact BF16 rows from packed FP16 embedding table w16 and int16 exponent(s)."""
     ext()
     return torch.ops.volta_bf16.unpack_fp16_embedding(w16, exp_i16, indices, int(padding_idx))
+
+
+def audit_groups_ro(
+    x: torch.Tensor,
+    num_groups: int,
+    target_exp: int = TARGET_EXP,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Read-only grouped BF16->FP16 audit returning (ew_out, loss_count, max_abs_err, has_nonfinite)."""
+    ext()
+    return torch.ops.volta_bf16.audit_groups_ro(x, int(num_groups), int(target_exp))
+
+
+def convert_groups_inplace(x_buf: torch.Tensor, ew_in: torch.Tensor) -> None:
+    """In-place 2B->2B grouped BF16->FP16 conversion using pre-audited ew_in."""
+    ext()
+    torch.ops.volta_bf16.convert_groups_inplace(x_buf, ew_in)
+
+
+def quantize_rows_inplace(
+    buf: torch.Tensor,
+    active_rows: torch.Tensor | None = None,
+    target_exp: int = TARGET_EXP,
+) -> torch.Tensor:
+    """In-place 2B->2B row quantization (CUDA-Graph safe with optional GPU active_rows scalar)."""
+    ext()
+    return torch.ops.volta_bf16.quantize_rows_inplace(buf, active_rows, int(target_exp))
+
+
+def epilogue_ldexp_f32(
+    c_fp32: torch.Tensor,
+    ea: torch.Tensor,
+    eb: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    alpha: float = 1.0,
+    eb_scalar: int = 0,
+) -> torch.Tensor:
+    """Exact FP32 ldexp epilogue: ldexp(c_fp32 * alpha, ea + eb) + bias (BF16 or FP32 bias)."""
+    ext()
+    return torch.ops.volta_bf16.epilogue_ldexp_f32(c_fp32, ea, eb, bias, float(alpha), int(eb_scalar))

@@ -11,6 +11,7 @@
 
 #include "format.cuh"
 #include "kernels.cuh"
+#include "train_kernels.cuh"
 #include "sm75_gemm.h"
 
 #include <ATen/ATen.h>
@@ -1704,6 +1705,191 @@ at::Tensor op_unpack_fp16_embedding_cuda(
   return out;
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> op_audit_groups_ro_cuda(
+    const at::Tensor& x, int64_t num_groups, int64_t target_exp) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.is_contiguous(),
+              "audit_groups_ro expects contiguous CUDA bfloat16 tensor");
+  TORCH_CHECK(num_groups >= 0, "audit_groups_ro: num_groups must be >= 0");
+  check_target_exp(target_exp, "audit_groups_ro");
+  int64_t group_elems = 0;
+  if (num_groups == 0) {
+    TORCH_CHECK(x.numel() == 0, "audit_groups_ro: num_groups == 0 requires empty tensor");
+  } else {
+    TORCH_CHECK(x.numel() % num_groups == 0,
+                "audit_groups_ro: x.numel() (", x.numel(),
+                ") must be divisible by num_groups (", num_groups, ")");
+    group_elems = x.numel() / num_groups;
+  }
+  c10::cuda::CUDAGuard device_guard(x.device());
+  auto ew_out = at::empty({num_groups}, x.options().dtype(at::kShort));
+  auto loss_count = at::empty({1}, x.options().dtype(at::kLong));
+  auto max_abs_err = at::empty({1}, x.options().dtype(at::kFloat));
+  auto has_nonfinite = at::empty({1}, x.options().dtype(at::kInt));
+  at::Tensor ws;
+  uint32_t* ws_ptr = nullptr;
+  if (num_groups > 0 && num_groups < 64 && group_elems > 65536) {
+    ws = at::empty({num_groups}, x.options().dtype(at::kInt));
+    ws_ptr = reinterpret_cast<uint32_t*>(ws.data_ptr<int32_t>());
+  }
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::audit_groups_bf16_to_fp16_ro(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+          num_groups,
+          group_elems,
+          ew_out.data_ptr<int16_t>(),
+          reinterpret_cast<uint64_t*>(loss_count.data_ptr<int64_t>()),
+          reinterpret_cast<uint32_t*>(max_abs_err.data_ptr<float>()),
+          reinterpret_cast<uint32_t*>(has_nonfinite.data_ptr<int32_t>()),
+          ws_ptr,
+          static_cast<int>(target_exp),
+          stream),
+      "audit_groups_ro");
+  return {ew_out, loss_count, max_abs_err, has_nonfinite};
+}
+
+void op_convert_groups_inplace_cuda(at::Tensor x_buf, const at::Tensor& ew_in) {
+  TORCH_CHECK(!x_buf.requires_grad(),
+              "convert_groups_inplace does not allow requires_grad=True tensors (detach or use .data)");
+  TORCH_CHECK(x_buf.is_cuda() && x_buf.is_contiguous() &&
+                  (x_buf.scalar_type() == at::kBFloat16 ||
+                   x_buf.scalar_type() == at::kUInt16 ||
+                   x_buf.scalar_type() == at::kShort),
+              "convert_groups_inplace expects contiguous 2-byte CUDA bfloat16/uint16/int16 tensor");
+  TORCH_CHECK(ew_in.is_cuda() && ew_in.device() == x_buf.device() &&
+                  ew_in.scalar_type() == at::kShort,
+              "convert_groups_inplace expects CUDA int16 ew_in on same device as x_buf");
+  const int64_t num_groups = ew_in.numel();
+  int64_t group_elems = 0;
+  if (num_groups == 0) {
+    TORCH_CHECK(x_buf.numel() == 0, "convert_groups_inplace: empty ew_in requires empty x_buf");
+  } else {
+    TORCH_CHECK(x_buf.numel() % num_groups == 0,
+                "convert_groups_inplace: x_buf.numel() (", x_buf.numel(),
+                ") must be divisible by ew_in.numel() (", num_groups, ")");
+    group_elems = x_buf.numel() / num_groups;
+  }
+  c10::cuda::CUDAGuard device_guard(x_buf.device());
+  auto ew_c = ew_in.contiguous();
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::convert_groups_bf16_to_fp16_inplace(
+          reinterpret_cast<__nv_bfloat16*>(x_buf.data_ptr()),
+          num_groups,
+          group_elems,
+          ew_c.data_ptr<int16_t>(),
+          stream),
+      "convert_groups_inplace");
+  if (auto* impl = x_buf.unsafeGetTensorImpl()) {
+    impl->bump_version();
+  }
+}
+
+at::Tensor op_quantize_rows_inplace_cuda(
+    at::Tensor buf,
+    const std::optional<at::Tensor>& active_rows,
+    int64_t target_exp) {
+  TORCH_CHECK(!buf.requires_grad(),
+              "quantize_rows_inplace does not allow requires_grad=True tensors (detach or use .data)");
+  TORCH_CHECK(buf.is_cuda() && buf.dim() == 2 && buf.stride(1) == 1 &&
+                  (buf.size(0) <= 1 || buf.stride(0) >= buf.size(1)) &&
+                  (buf.scalar_type() == at::kBFloat16 ||
+                   buf.scalar_type() == at::kUInt16 ||
+                   buf.scalar_type() == at::kShort),
+              "quantize_rows_inplace expects non-overlapping row-major 2D 2-byte CUDA tensor");
+  check_target_exp(target_exp, "quantize_rows_inplace");
+  c10::cuda::CUDAGuard device_guard(buf.device());
+  const int32_t* active_ptr = nullptr;
+  at::Tensor active_c;
+  if (active_rows.has_value() && active_rows->defined()) {
+    TORCH_CHECK(active_rows->is_cuda() && active_rows->device() == buf.device() &&
+                    active_rows->scalar_type() == at::kInt && active_rows->numel() == 1,
+                "quantize_rows_inplace: active_rows must be 1-element CUDA int32 tensor on same device");
+    active_c = active_rows->contiguous();
+    active_ptr = active_c.data_ptr<int32_t>();
+  }
+  const int64_t max_rows = buf.size(0);
+  const int64_t K = buf.size(1);
+  auto e_inv = at::empty({max_rows}, buf.options().dtype(at::kShort));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::quantize_rows_inplace(
+          reinterpret_cast<__nv_bfloat16*>(buf.data_ptr()),
+          e_inv.data_ptr<int16_t>(),
+          max_rows,
+          K,
+          buf.stride(0),
+          active_ptr,
+          static_cast<int>(target_exp),
+          stream),
+      "quantize_rows_inplace");
+  if (auto* impl = buf.unsafeGetTensorImpl()) {
+    impl->bump_version();
+  }
+  return e_inv;
+}
+
+at::Tensor op_epilogue_ldexp_f32_cuda(
+    const at::Tensor& c_fp32,
+    const at::Tensor& ea,
+    const std::optional<at::Tensor>& eb,
+    const std::optional<at::Tensor>& bias,
+    double alpha,
+    int64_t eb_scalar) {
+  TORCH_CHECK(c_fp32.is_cuda() && c_fp32.scalar_type() == at::kFloat && c_fp32.dim() == 2,
+              "epilogue_ldexp_f32 expects 2D CUDA float32 c_fp32");
+  c10::cuda::CUDAGuard device_guard(c_fp32.device());
+  const int64_t M = c_fp32.size(0);
+  const int64_t Nc = c_fp32.size(1);
+  TORCH_CHECK(ea.is_cuda() && ea.device() == c_fp32.device() && ea.scalar_type() == at::kShort &&
+                  ea.dim() == 1 && ea.size(0) == M,
+              "epilogue_ldexp_f32: ea must be 1D int16 CUDA tensor on same device with length M");
+  const bool has_eb = eb.has_value() && eb->defined();
+  TORCH_CHECK(!(has_eb && eb_scalar != 0),
+              "epilogue_ldexp_f32: eb and non-zero eb_scalar are mutually exclusive");
+  at::Tensor eb_c;
+  const int16_t* eb_ptr = nullptr;
+  if (has_eb) {
+    TORCH_CHECK(eb->is_cuda() && eb->device() == c_fp32.device() && eb->scalar_type() == at::kShort &&
+                    eb->dim() == 1 && eb->size(0) == Nc,
+                "epilogue_ldexp_f32: eb must be 1D int16 CUDA tensor on same device with length Nc");
+    eb_c = eb->contiguous();
+    eb_ptr = eb_c.data_ptr<int16_t>();
+  }
+  at::Tensor bias_c;
+  const __nv_bfloat16* bias_bf16_ptr = nullptr;
+  const float* bias_f32_ptr = nullptr;
+  if (bias.has_value() && bias->defined()) {
+    TORCH_CHECK(bias->is_cuda() && bias->device() == c_fp32.device() &&
+                    bias->dim() == 1 && bias->size(0) == Nc &&
+                    (bias->scalar_type() == at::kBFloat16 || bias->scalar_type() == at::kFloat),
+                "epilogue_ldexp_f32: bias must be 1D bfloat16 or float32 CUDA tensor on same device with length Nc");
+    bias_c = bias->contiguous();
+    if (bias_c.scalar_type() == at::kBFloat16) {
+      bias_bf16_ptr = reinterpret_cast<const __nv_bfloat16*>(bias_c.data_ptr());
+    } else {
+      bias_f32_ptr = bias_c.data_ptr<float>();
+    }
+  }
+  auto c_contig = c_fp32.contiguous();
+  auto ea_contig = ea.contiguous();
+  auto out = at::empty({M, Nc}, c_fp32.options().dtype(at::kFloat));
+  if (M == 0 || Nc == 0) return out;
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  check_cuda(
+      core::epilogue_ldexp_2d_f32(
+          c_contig.data_ptr<float>(),
+          ea_contig.data_ptr<int16_t>(),
+          eb_ptr,
+          bias_bf16_ptr,
+          bias_f32_ptr,
+          out.data_ptr<float>(),
+          M, Nc, out.stride(0), out.stride(1),
+          static_cast<float>(alpha), stream, static_cast<int>(eb_scalar)),
+      "epilogue_ldexp_f32");
+  return out;
+}
+
 // ============================================================================
 // Meta (FakeTensor) implementations
 // ============================================================================
@@ -1776,6 +1962,31 @@ at::Tensor op_unpack_fp16_embedding_meta(
   return at::empty(out_sizes, w16.options().dtype(at::kBFloat16));
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> op_audit_groups_ro_meta(
+    const at::Tensor& x, int64_t num_groups, int64_t) {
+  return {at::empty({num_groups}, x.options().dtype(at::kShort)),
+          at::empty({1}, x.options().dtype(at::kLong)),
+          at::empty({1}, x.options().dtype(at::kFloat)),
+          at::empty({1}, x.options().dtype(at::kInt))};
+}
+
+void op_convert_groups_inplace_meta(at::Tensor, const at::Tensor&) {}
+
+at::Tensor op_quantize_rows_inplace_meta(
+    at::Tensor buf, const std::optional<at::Tensor>&, int64_t) {
+  return at::empty({buf.size(0)}, buf.options().dtype(at::kShort));
+}
+
+at::Tensor op_epilogue_ldexp_f32_meta(
+    const at::Tensor& c_fp32,
+    const at::Tensor&,
+    const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&,
+    double,
+    int64_t) {
+  return at::empty({c_fp32.size(0), c_fp32.size(1)}, c_fp32.options().dtype(at::kFloat));
+}
+
 }  // namespace
 }  // namespace volta_bf16
 
@@ -1796,6 +2007,10 @@ TORCH_LIBRARY(volta_bf16, m) {
   m.def("pack_rows_audit(Tensor x, int target_exp=15) -> (Tensor, Tensor, Tensor)");
   m.def("pack_rows_inplace_audit(Tensor(a!) x_buf, int target_exp=15) -> (Tensor, Tensor)");
   m.def("unpack_fp16_embedding(Tensor w16, Tensor exp_i16, Tensor indices, int padding_idx=-1) -> Tensor");
+  m.def("audit_groups_ro(Tensor x, int num_groups, int target_exp=15) -> (Tensor, Tensor, Tensor, Tensor)");
+  m.def("convert_groups_inplace(Tensor(a!) x_buf, Tensor ew_in) -> ()");
+  m.def("quantize_rows_inplace(Tensor(a!) buf, Tensor? active_rows=None, int target_exp=15) -> Tensor");
+  m.def("epilogue_ldexp_f32(Tensor c_fp32, Tensor ea, Tensor? eb=None, Tensor? bias=None, float alpha=1.0, int eb_scalar=0) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(volta_bf16, CUDA, m) {
@@ -1811,6 +2026,10 @@ TORCH_LIBRARY_IMPL(volta_bf16, CUDA, m) {
   m.impl("pack_rows_audit", &volta_bf16::op_pack_rows_audit_cuda);
   m.impl("pack_rows_inplace_audit", &volta_bf16::op_pack_rows_inplace_audit_cuda);
   m.impl("unpack_fp16_embedding", &volta_bf16::op_unpack_fp16_embedding_cuda);
+  m.impl("audit_groups_ro", &volta_bf16::op_audit_groups_ro_cuda);
+  m.impl("convert_groups_inplace", &volta_bf16::op_convert_groups_inplace_cuda);
+  m.impl("quantize_rows_inplace", &volta_bf16::op_quantize_rows_inplace_cuda);
+  m.impl("epilogue_ldexp_f32", &volta_bf16::op_epilogue_ldexp_f32_cuda);
 }
 
 TORCH_LIBRARY_IMPL(volta_bf16, Meta, m) {
@@ -1826,6 +2045,10 @@ TORCH_LIBRARY_IMPL(volta_bf16, Meta, m) {
   m.impl("pack_rows_audit", &volta_bf16::op_pack_rows_audit_meta);
   m.impl("pack_rows_inplace_audit", &volta_bf16::op_pack_rows_inplace_audit_meta);
   m.impl("unpack_fp16_embedding", &volta_bf16::op_unpack_fp16_embedding_meta);
+  m.impl("audit_groups_ro", &volta_bf16::op_audit_groups_ro_meta);
+  m.impl("convert_groups_inplace", &volta_bf16::op_convert_groups_inplace_meta);
+  m.impl("quantize_rows_inplace", &volta_bf16::op_quantize_rows_inplace_meta);
+  m.impl("epilogue_ldexp_f32", &volta_bf16::op_epilogue_ldexp_f32_meta);
 }
 
 TORCH_LIBRARY_IMPL(aten, CUDA, m) {

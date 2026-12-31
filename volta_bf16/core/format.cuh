@@ -29,6 +29,8 @@ namespace core {
 // leaving 1 bit of headroom below FP16 max (65504) while maximizing subnormal-free dynamic range.
 constexpr int kDefaultTargetExp = 15;
 constexpr int kNegInfExp = -1000000;
+// Sentinel exponent for strictly all-zero rows (never truncate kNegInfExp into int16_t).
+constexpr int16_t kBf16ZeroRowExp = static_cast<int16_t>(-32768);
 
 __host__ __device__ __forceinline__ bool is_aligned16(const void* ptr) {
   return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
@@ -175,6 +177,143 @@ __device__ __forceinline__ bool is_bf16_pack_lossy_from_half(
 
 __device__ __forceinline__ bool is_bf16_pack_lossy(__nv_bfloat16 x, int shift) {
   return is_bf16_pack_lossy_from_half(x, bf16_ldexp_to_half(x, shift), shift);
+}
+
+// ---------------------------------------------------------------------------
+// Fast device BF16 micro-scaling, branchless 3-step ldexp, & packed vector helpers
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float bf16_pow2_f32(int e) {
+  return __uint_as_float(static_cast<uint32_t>(127 + e) << 23);
+}
+
+// Branchless 3-step power-of-2 scaling (zero branches, zero integer division, zero stack frame).
+// Bit-exact vs ldexpf for all normal FP32 results; 0-ULP deviation after RN to BF16.
+__device__ __forceinline__ float bf16_ldexp_3step(float x, int exp) {
+  const int e = max(-378, min(378, exp));
+  const int e1 = max(-126, min(126, e >> 1));
+  const int r1 = e - e1;
+  const int e2 = r1 >> 1;
+  const int e3 = r1 - e2;
+  return ((x * bf16_pow2_f32(e1)) * bf16_pow2_f32(e2)) * bf16_pow2_f32(e3);
+}
+
+// Branchless 8xBF16 magnitude max in a uint4 (bits [14:0] = max |bf16| bits).
+__device__ __forceinline__ uint32_t bf16_u4_max_abs(const uint4& v) {
+  uint32_t m = max(v.x & 0x7FFFu, (v.x >> 16) & 0x7FFFu);
+  m = max(m, max(v.y & 0x7FFFu, (v.y >> 16) & 0x7FFFu));
+  m = max(m, max(v.z & 0x7FFFu, (v.z >> 16) & 0x7FFFu));
+  m = max(m, max(v.w & 0x7FFFu, (v.w >> 16) & 0x7FFFu));
+  return m;
+}
+
+// Cold-path scan separating finite magnitude max [15:0] and non-finite bit [16].
+__device__ __forceinline__ uint32_t bf16_u4_scan_max_and_nf(const uint4& v) {
+  uint32_t max_u = 0u;
+  uint32_t nf = 0u;
+  auto scan_word = [&](uint32_t w) {
+    const uint32_t a0 = w & 0x7FFFu;
+    const uint32_t a1 = (w >> 16) & 0x7FFFu;
+    max_u = (a0 < 0x7F80u) ? max(max_u, a0) : max_u;
+    nf |= static_cast<uint32_t>(a0 >= 0x7F80u);
+    max_u = (a1 < 0x7F80u) ? max(max_u, a1) : max_u;
+    nf |= static_cast<uint32_t>(a1 >= 0x7F80u);
+  };
+  scan_word(v.x);
+  scan_word(v.y);
+  scan_word(v.z);
+  scan_word(v.w);
+  return max_u | (nf << 16);
+}
+
+__device__ __forceinline__ uint32_t bf16_combine_max_nf(uint32_t a, uint32_t b) {
+  return max(a & 0xFFFFu, b & 0xFFFFu) | ((a | b) & 0x10000u);
+}
+
+__device__ __forceinline__ int16_t bf16_packed_to_row_exp(
+    uint32_t packed, int target_exp = kDefaultTargetExp) {
+  const uint32_t max_u = packed & 0xFFFFu;
+  if (max_u == 0u) {
+    return ((packed & 0x10000u) != 0u) ? static_cast<int16_t>(0) : kBf16ZeroRowExp;
+  }
+  const float amax = bf16_to_f32_fast(static_cast<uint16_t>(max_u));
+  return static_cast<int16_t>(compute_scale_exp(amax, target_exp));
+}
+
+// Single shared 8xBF16 -> 8xFP16 converter via one FP32 multiply per lane.
+__device__ __forceinline__ uint4 bf16_u4_scale_single_mul(const uint4& raw, float inv_s) {
+  const __half2 h0 = __floats2half2_rn(
+      __uint_as_float((raw.x & 0xFFFFu) << 16) * inv_s,
+      __uint_as_float(raw.x & 0xFFFF0000u) * inv_s);
+  const __half2 h1 = __floats2half2_rn(
+      __uint_as_float((raw.y & 0xFFFFu) << 16) * inv_s,
+      __uint_as_float(raw.y & 0xFFFF0000u) * inv_s);
+  const __half2 h2 = __floats2half2_rn(
+      __uint_as_float((raw.z & 0xFFFFu) << 16) * inv_s,
+      __uint_as_float(raw.z & 0xFFFF0000u) * inv_s);
+  const __half2 h3 = __floats2half2_rn(
+      __uint_as_float((raw.w & 0xFFFFu) << 16) * inv_s,
+      __uint_as_float(raw.w & 0xFFFF0000u) * inv_s);
+  uint4 out;
+  std::memcpy(&out.x, &h0, sizeof(out.x));
+  std::memcpy(&out.y, &h1, sizeof(out.y));
+  std::memcpy(&out.z, &h2, sizeof(out.z));
+  std::memcpy(&out.w, &h3, sizeof(out.w));
+  return out;
+}
+
+// Cold-path preparation for zero, tiny subnormal (shift > 126), or non-finite rows.
+// Exact for |x| < 2^-111: x * 2^64 is an exact normal BF16 (lower 16 FP32 bits == 0).
+__device__ __forceinline__ float bf16_prepare_cold_scale(uint4& v, int16_t e) {
+  if (e == kBf16ZeroRowExp) {
+    return 0.0f;
+  }
+  int shift = -static_cast<int>(e);
+  if (shift > 126) {
+    const float s64 = bf16_pow2_f32(64);
+    auto sh64 = [&](uint32_t w) -> uint32_t {
+      const float f0 = __uint_as_float((w & 0xFFFFu) << 16) * s64;
+      const float f1 = __uint_as_float(w & 0xFFFF0000u) * s64;
+      return (__float_as_uint(f0) >> 16) | (__float_as_uint(f1) & 0xFFFF0000u);
+    };
+    v.x = sh64(v.x);
+    v.y = sh64(v.y);
+    v.z = sh64(v.z);
+    v.w = sh64(v.w);
+    shift -= 64;
+  }
+  return bf16_pow2_f32(shift);
+}
+
+__device__ __forceinline__ float2 bf16x2_bits_to_f2(uint32_t bf16x2) {
+  const uint16_t u0 = static_cast<uint16_t>(bf16x2 & 0xFFFFu);
+  const uint16_t u1 = static_cast<uint16_t>(bf16x2 >> 16);
+  return make_float2(bf16_to_f32_fast(u0), bf16_to_f32_fast(u1));
+}
+
+__device__ __forceinline__ float fmax_finite_bf16x2(float amax, uint32_t bf16x2) {
+  const float2 f = bf16x2_bits_to_f2(bf16x2);
+  if (is_finite_f32(f.x)) amax = fmaxf(amax, fabsf(f.x));
+  if (is_finite_f32(f.y)) amax = fmaxf(amax, fabsf(f.y));
+  return amax;
+}
+
+__device__ __forceinline__ uint32_t bf16x2_ldexp_to_half2_bits(uint32_t bf16x2, int shift) {
+  const float2 f = bf16x2_bits_to_f2(bf16x2);
+  const __half2 h2 = __floats2half2_rn(ldexpf(f.x, shift), ldexpf(f.y, shift));
+  uint32_t out_bits;
+  std::memcpy(&out_bits, &h2, sizeof(out_bits));
+  return out_bits;
+}
+
+__device__ __forceinline__ uint32_t half2_ldexp_to_bf16x2_bits(uint32_t h2_bits, int shift) {
+  __half2 h2;
+  std::memcpy(&h2, &h2_bits, sizeof(h2));
+  const float2 f = __half22float2(h2);
+  const __nv_bfloat162 b2 = __floats2bfloat162_rn(ldexpf(f.x, shift), ldexpf(f.y, shift));
+  uint32_t out_bits;
+  std::memcpy(&out_bits, &b2, sizeof(out_bits));
+  return out_bits;
 }
 
 // ---------------------------------------------------------------------------

@@ -143,17 +143,20 @@ jobs:
             GENCODE="-gencode=arch=compute_70,code=sm_70 $GENCODE"
             REQ_ARCH="--require-arch sm_70 $REQ_ARCH"
           fi
-          nvcc -c volta_bf16/core/kernels.cu \
-            -Ivolta_bf16/core \
-            -std=c++20 -O3 --expt-relaxed-constexpr \
-            -Xptxas -v \
-            $GENCODE \
-            -o /tmp/volta_bf16_core_kernels.o 2>&1 | tee /tmp/core_build.log
-          python tools/sass_audit.py \
-            --ptxas-log /tmp/core_build.log \
-            --binary /tmp/volta_bf16_core_kernels.o \
-            --min-kernels 20 \
-            $REQ_ARCH
+          for unit in pack act_pack epilogue train_kernels; do
+            echo "=== Standalone PyTorch-free compile: volta_bf16/core/${unit}.cu ==="
+            nvcc -c "volta_bf16/core/${unit}.cu" \
+              -Ivolta_bf16/core \
+              -std=c++20 -O3 --expt-relaxed-constexpr \
+              -Xptxas -v \
+              $GENCODE \
+              -o "/tmp/volta_bf16_core_${unit}.o" 2>&1 | tee "/tmp/core_${unit}_build.log"
+            python tools/sass_audit.py \
+              --ptxas-log "/tmp/core_${unit}_build.log" \
+              --binary "/tmp/volta_bf16_core_${unit}.o" \
+              --min-kernels 4 \
+              $REQ_ARCH
+          done
       - name: Install PyTorch & build tools
         run: |
           python -m pip install --upgrade pip

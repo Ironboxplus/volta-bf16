@@ -107,7 +107,10 @@ def get_extensions():
         CUDAExtension(
             name="volta_bf16._C",
             sources=[
-                "volta_bf16/core/kernels.cu",
+                "volta_bf16/core/pack.cu",
+                "volta_bf16/core/act_pack.cu",
+                "volta_bf16/core/epilogue.cu",
+                "volta_bf16/core/train_kernels.cu",
                 "volta_bf16/torch/volta_bf16_ops.cpp",
                 "volta_bf16/sm75/gemm_sm75.cu",
             ],

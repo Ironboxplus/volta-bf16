@@ -1,6 +1,6 @@
 #pragma once
 
-// volta-bf16/core/kernels.cuh — Pure C++ CUDA kernel launchers (zero PyTorch/ATen/Python deps).
+// volta-bf16/core/kernels.cuh — Pure C++ inference CUDA kernel launchers (zero PyTorch/ATen/Python deps).
 // Designed for direct standalone compilation into downstream runtimes (e.g. vllm-v100)
 // without any PyTorch dispatcher registration or wheel dependency.
 
@@ -15,7 +15,7 @@ namespace volta_bf16 {
 namespace core {
 
 // ---------------------------------------------------------------------------
-// Quantization (BF16 -> FP16 + signed int16 exponent)
+// Inference Activation Row Quantization (act_pack.cu)
 // ---------------------------------------------------------------------------
 
 cudaError_t quantize_rows(
@@ -56,20 +56,6 @@ cudaError_t quantize_rows_folded(
     int target_exp,
     cudaStream_t stream);
 
-// Caller provides col_max_ws of at least K int32_t elements (initialized internally).
-cudaError_t quantize_cols(
-    const __nv_bfloat16* x,
-    const int16_t* row_exp,
-    __half* y,
-    int16_t* e_inv_out,
-    int32_t* col_max_ws,
-    int64_t R,
-    int64_t K,
-    int64_t sx0,
-    int64_t sx1,
-    int target_exp,
-    cudaStream_t stream);
-
 cudaError_t row_exp_only(
     const __nv_bfloat16* x,
     int16_t* e_inv_out,
@@ -79,13 +65,46 @@ cudaError_t row_exp_only(
     int target_exp,
     cudaStream_t stream);
 
+// In-place 2B->2B activation row quantization (CUDA-Graph safe).
+// Returns cudaErrorInvalidValue if max_rows > 1 && stride0 < K (overlapping rows).
+cudaError_t quantize_rows_inplace(
+    __nv_bfloat16* buf,
+    int16_t* e_inv_out,
+    int64_t max_rows,
+    int64_t K,
+    int64_t stride0,
+    const int32_t* active_rows_ptr,  // optional GPU ptr; early-exits when row >= *active_rows_ptr
+    int target_exp,
+    cudaStream_t stream);
+
 // ---------------------------------------------------------------------------
-// Load-time lossless-audited packing (in-place safe, zero host sync)
+// Load-Time Grouped Read-Only Audit, In-Place Weight Pack & Embedding Unpack (pack.cu)
 // ---------------------------------------------------------------------------
 
-// Supports in-place: y == reinterpret_cast<__half*>(const_cast<__nv_bfloat16*>(x)).
-// Caller provides max_bits_ws (1 uint32_t element), tensor_exp_out (1 int16_t),
-// and loss_count_out (1 uint64_t).
+// 100% READ-ONLY grouped audit covering G=1 (2D tensor), G=E (3D experts),
+// G=R (2D rows), and G=E*R (3D expert-rows) via one unified implementation.
+// Zero host sync; NEVER mutates x.
+cudaError_t audit_groups_bf16_to_fp16_ro(
+    const __nv_bfloat16* x,
+    int64_t num_groups,
+    int64_t group_elems,
+    int16_t* ew_out,                // [num_groups]
+    uint64_t* loss_count_out,       // [1]
+    uint32_t* max_abs_err_bits_out, // [1] (float bits via atomicMax)
+    uint32_t* has_nonfinite_out,    // [1] (0 or 1)
+    uint32_t* group_max_bits_ws,    // [num_groups] scratch (only used when multi-CTA)
+    int target_exp,
+    cudaStream_t stream);
+
+// In-place 2B->2B grouped BF16->FP16 conversion using pre-audited ew_in[g].
+cudaError_t convert_groups_bf16_to_fp16_inplace(
+    __nv_bfloat16* x_buf,
+    int64_t num_groups,
+    int64_t group_elems,
+    const int16_t* ew_in,           // [num_groups]
+    cudaStream_t stream);
+
+// Backward-compatible fused pack+audit wrappers (in-place safe, zero host sync).
 cudaError_t pack_tensor_bf16_to_fp16_audit(
     const __nv_bfloat16* x,
     __half* y,
@@ -96,8 +115,7 @@ cudaError_t pack_tensor_bf16_to_fp16_audit(
     int target_exp,
     cudaStream_t stream);
 
-// Supports in-place when sx1 == 1, sx0 == sy0, and (R <= 1 || sx0 >= K):
-//   y == reinterpret_cast<__half*>(const_cast<__nv_bfloat16*>(x)).
+// Supports in-place when sx1 == 1, sx0 == sy0, and (R <= 1 || sx0 >= K).
 // Returns cudaErrorInvalidValue if in-place preconditions are violated.
 cudaError_t pack_rows_bf16_to_fp16_audit(
     const __nv_bfloat16* x,
@@ -112,10 +130,7 @@ cudaError_t pack_rows_bf16_to_fp16_audit(
     int target_exp,
     cudaStream_t stream);
 
-// ---------------------------------------------------------------------------
-// Packed FP16 embedding lookup -> bit-exact BF16 rows
-// ---------------------------------------------------------------------------
-
+// Packed FP16 embedding lookup -> bit-exact BF16 rows.
 cudaError_t unpack_fp16_embedding_rows_i32(
     const __half* w16,
     const int16_t* exp_i16,
@@ -145,7 +160,7 @@ cudaError_t unpack_fp16_embedding_rows_i64(
     cudaStream_t stream);
 
 // ---------------------------------------------------------------------------
-// Accumulation, ldexp epilogues, skinny FMA GEMM, and cuBLAS FP16->FP32 GEMM
+// Inference Epilogues & cuBLAS FP16->FP32 Launcher (epilogue.cu)
 // ---------------------------------------------------------------------------
 
 cudaError_t accumulate_ldexp_2d(
@@ -174,6 +189,23 @@ cudaError_t epilogue_ldexp_2d(
     cudaStream_t stream,
     int eb_scalar = 0);
 
+// Exact FP32 output epilogue: out_f32[m, n] = ldexpf(c * alpha, ea[m] + (eb ? eb[n] : eb_scalar)) + bias.
+// bias_bf16 and bias_f32 are mutually exclusive (returns cudaErrorInvalidValue if both non-null).
+cudaError_t epilogue_ldexp_2d_f32(
+    const float* c_fp32,
+    const int16_t* ea,
+    const int16_t* eb,
+    const __nv_bfloat16* bias_bf16,
+    const float* bias_f32,
+    float* out_f32,
+    int64_t M,
+    int64_t Nc,
+    int64_t out_sm,
+    int64_t out_sn,
+    float alpha,
+    cudaStream_t stream,
+    int eb_scalar = 0);
+
 cudaError_t epilogue_ldexp_3d(
     const float* c_fp32,
     const int16_t* ea,
@@ -195,24 +227,6 @@ cudaError_t epilogue_ldexp_3d(
     float beta,
     cudaStream_t stream);
 
-cudaError_t bf16_skinny_gemm(
-    const __nv_bfloat16* a,
-    int64_t lda,
-    const __nv_bfloat16* w_nk,
-    int64_t ldw,
-    const __nv_bfloat16* bias,
-    int64_t bias_sm,
-    int64_t bias_sn,
-    __nv_bfloat16* out,
-    int64_t out_sm,
-    int64_t out_sn,
-    int64_t M,
-    int64_t N,
-    int64_t K,
-    float alpha,
-    float beta,
-    cudaStream_t stream);
-
 cublasStatus_t cublas_gemm_16f_to_32f(
     cublasHandle_t handle,
     bool b_is_row_major,
@@ -227,114 +241,6 @@ cublasStatus_t cublas_gemm_16f_to_32f(
     float* c_ptr,
     int64_t ldc,
     float alpha = 1.0f);
-
-// ---------------------------------------------------------------------------
-// SDPA helpers
-// ---------------------------------------------------------------------------
-
-cudaError_t head_amax(
-    const __nv_bfloat16* x,
-    float* amax_out,
-    int64_t B,
-    int64_t H,
-    int64_t S,
-    int64_t D,
-    int64_t sb,
-    int64_t sh,
-    int64_t ss,
-    int64_t sd,
-    cudaStream_t stream);
-
-cudaError_t head_amax(
-    const __half* x,
-    float* amax_out,
-    int64_t B,
-    int64_t H,
-    int64_t S,
-    int64_t D,
-    int64_t sb,
-    int64_t sh,
-    int64_t ss,
-    int64_t sd,
-    cudaStream_t stream);
-
-cudaError_t head_scale_cast(
-    const __nv_bfloat16* x,
-    const int32_t* exp_i32,
-    __half* out,
-    int64_t B,
-    int64_t H,
-    int64_t S,
-    int64_t D,
-    int64_t sb,
-    int64_t sh,
-    int64_t ss,
-    int64_t sd,
-    cudaStream_t stream);
-
-cudaError_t head_scale_cast(
-    const __half* x,
-    const int32_t* exp_i32,
-    __nv_bfloat16* out,
-    int64_t B,
-    int64_t H,
-    int64_t S,
-    int64_t D,
-    int64_t sb,
-    int64_t sh,
-    int64_t ss,
-    int64_t sd,
-    cudaStream_t stream);
-
-cudaError_t head_scale_cast(
-    const __half* x,
-    const int32_t* exp_i32,
-    __half* out,
-    int64_t B,
-    int64_t H,
-    int64_t S,
-    int64_t D,
-    int64_t sb,
-    int64_t sh,
-    int64_t ss,
-    int64_t sd,
-    cudaStream_t stream);
-
-cudaError_t head_scale_cast(
-    const __nv_bfloat16* x,
-    const int32_t* exp_i32,
-    __nv_bfloat16* out,
-    int64_t B,
-    int64_t H,
-    int64_t S,
-    int64_t D,
-    int64_t sb,
-    int64_t sh,
-    int64_t ss,
-    int64_t sd,
-    cudaStream_t stream);
-
-cudaError_t sdpa_check_sticky(
-    const float* amax_q,
-    const float* amax_k,
-    const int32_t* eq,
-    const int32_t* ek,
-    int32_t* sticky_flag,
-    int64_t n,
-    int32_t limit,
-    cudaStream_t stream);
-
-// ---------------------------------------------------------------------------
-// Hardware SWAR PRMT self-test table generator
-// ---------------------------------------------------------------------------
-
-// Populates all 256 E4M3FN, 256 E5M2, 16 E2M1, and 256 E8M0 unpacked entries on GPU.
-cudaError_t test_swar_unpack_tables(
-    __half* e4m3_out,
-    __half* e5m2_out,
-    __half* e2m1_out,
-    float* e8m0_out,
-    cudaStream_t stream);
 
 }  // namespace core
 }  // namespace volta_bf16
