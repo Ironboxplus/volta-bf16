@@ -386,7 +386,8 @@ cudaError_t launch_epilogue_ldexp_2d_f32(
 
 // ============================================================================
 // 3. Fused FP32 GEMM ldexp epilogue + gated activation + FP16 row packing
-//    Reads c_fp32 [M, 2*D] once per pass (1-pass reg-cached D<=4096, 2-pass D>4096).
+//    Reads c_fp32 [M, 2*D] once in 1-pass (256t D<=4096, 1024t 4096<D<=24576),
+//    or falls back to 2-pass for D>24576 / unaligned D.
 // ============================================================================
 
 __device__ __forceinline__ float fmax_finite_f32(float amax, float x) {
@@ -514,6 +515,131 @@ __global__ void __launch_bounds__(256) epilogue_act_mul_pack_f32_1pass_kernel(
   }
 }
 
+__device__ __forceinline__ float fast_ldexp_f32(float x, int exp) {
+  if (static_cast<uint32_t>(exp + 126) <= 252u) {
+    return x * bf16_pow2_f32(exp);
+  }
+  return bf16_ldexp_3step(x, exp);
+}
+
+__device__ __forceinline__ uint2 float4_shift_to_half4(
+    const float4& v, int shift, bool fast_shift, float s_fast) {
+  auto scale_out = [&](float val) -> float {
+    return fast_shift ? (val * s_fast) : bf16_ldexp_3step(val, shift);
+  };
+  const __half2 h0 = __floats2half2_rn(scale_out(v.x), scale_out(v.y));
+  const __half2 h1 = __floats2half2_rn(scale_out(v.z), scale_out(v.w));
+  uint2 out;
+  std::memcpy(&out.x, &h0, sizeof(out.x));
+  std::memcpy(&out.y, &h1, sizeof(out.y));
+  return out;
+}
+
+__device__ __forceinline__ uint4 float4x2_shift_to_half8(
+    const float4& v0, const float4& v1, int shift, bool fast_shift, float s_fast) {
+  const uint2 lo = float4_shift_to_half4(v0, shift, fast_shift, s_fast);
+  const uint2 hi = float4_shift_to_half4(v1, shift, fast_shift, s_fast);
+  return make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
+template <int ACT_TYPE, int EB_PER_COL>
+__device__ __forceinline__ float4 eval_epilogue_act_mul_4_fast(
+    const float4* cg4,
+    const float4* cu4,
+    const int16_t* eb,
+    int64_t D,
+    int vc4,
+    int row_base_exp,
+    bool fast_in,
+    float s_in) {
+  const float4 g = __ldg(cg4 + vc4);
+  const float4 u = __ldg(cu4 + vc4);
+  float4 v;
+  if constexpr (EB_PER_COL == 0) {
+    auto scale_in = [&](float val) -> float {
+      return fast_in ? (val * s_in) : bf16_ldexp_3step(val, row_base_exp);
+    };
+    v.x = apply_act_f32<ACT_TYPE>(scale_in(g.x)) * scale_in(u.x);
+    v.y = apply_act_f32<ACT_TYPE>(scale_in(g.y)) * scale_in(u.y);
+    v.z = apply_act_f32<ACT_TYPE>(scale_in(g.z)) * scale_in(u.z);
+    v.w = apply_act_f32<ACT_TYPE>(scale_in(g.w)) * scale_in(u.w);
+  } else {
+    const uint2 eg = __ldg(reinterpret_cast<const uint2*>(eb) + vc4);
+    const uint2 eu = __ldg(reinterpret_cast<const uint2*>(eb + D) + vc4);
+    v.x = apply_act_f32<ACT_TYPE>(fast_ldexp_f32(g.x, row_base_exp + static_cast<int>(static_cast<int16_t>(eg.x & 0xFFFFu)))) *
+          fast_ldexp_f32(u.x, row_base_exp + static_cast<int>(static_cast<int16_t>(eu.x & 0xFFFFu)));
+    v.y = apply_act_f32<ACT_TYPE>(fast_ldexp_f32(g.y, row_base_exp + static_cast<int>(static_cast<int16_t>(eg.x >> 16)))) *
+          fast_ldexp_f32(u.y, row_base_exp + static_cast<int>(static_cast<int16_t>(eu.x >> 16)));
+    v.z = apply_act_f32<ACT_TYPE>(fast_ldexp_f32(g.z, row_base_exp + static_cast<int>(static_cast<int16_t>(eg.y & 0xFFFFu)))) *
+          fast_ldexp_f32(u.z, row_base_exp + static_cast<int>(static_cast<int16_t>(eu.y & 0xFFFFu)));
+    v.w = apply_act_f32<ACT_TYPE>(fast_ldexp_f32(g.w, row_base_exp + static_cast<int>(static_cast<int16_t>(eg.y >> 16)))) *
+          fast_ldexp_f32(u.w, row_base_exp + static_cast<int>(static_cast<int16_t>(eu.y >> 16)));
+  }
+  return v;
+}
+
+template <int ACT_TYPE, int EB_PER_COL, int CACHE_VECS>
+__global__ void __launch_bounds__(1024, 1) epilogue_act_mul_pack_f32_wide_1pass_kernel(
+    const float* __restrict__ c_fp32,
+    const int16_t* __restrict__ ea,
+    const int16_t* __restrict__ eb,
+    int eb_scalar,
+    __half* __restrict__ y16_out,
+    int16_t* __restrict__ e_inv_out,
+    int64_t M,
+    int64_t D,
+    int target_exp) {
+  const int64_t m = static_cast<int64_t>(blockIdx.x);
+  if (m >= M) return;
+
+  const int row_base_exp =
+      static_cast<int>(__ldg(ea + m)) +
+      ((EB_PER_COL == 0) ? ((eb != nullptr) ? static_cast<int>(__ldg(eb)) : eb_scalar) : 0);
+  const bool fast_in = static_cast<uint32_t>(row_base_exp + 126) <= 252u;
+  const float s_in = fast_in ? bf16_pow2_f32(row_base_exp) : 1.0f;
+
+  const float* row_c = c_fp32 + m * (D << 1);
+  const float4* cg4 = reinterpret_cast<const float4*>(row_c);
+  const float4* cu4 = reinterpret_cast<const float4*>(row_c + D);
+  const int d8_i = static_cast<int>(D >> 3);
+
+  float4 v0[CACHE_VECS];
+  float4 v1[CACHE_VECS];
+  float amax = 0.0f;
+
+#pragma unroll
+  for (int c = 0; c < CACHE_VECS; ++c) {
+    const int idx = static_cast<int>(threadIdx.x) + c * 1024;
+    if (idx < d8_i) {
+      v0[c] = eval_epilogue_act_mul_4_fast<ACT_TYPE, EB_PER_COL>(
+          cg4, cu4, eb, D, idx << 1, row_base_exp, fast_in, s_in);
+      amax = fmax_finite_f4(amax, v0[c]);
+      v1[c] = eval_epilogue_act_mul_4_fast<ACT_TYPE, EB_PER_COL>(
+          cg4, cu4, eb, D, (idx << 1) + 1, row_base_exp, fast_in, s_in);
+      amax = fmax_finite_f4(amax, v1[c]);
+    }
+  }
+
+  __shared__ float smem[32];
+  amax = block_max_f32(amax, smem);
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (threadIdx.x == 0) {
+    e_inv_out[m] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+  const bool fast_s = static_cast<uint32_t>(shift + 126) <= 252u;
+  const float s_fast = fast_s ? bf16_pow2_f32(shift) : 1.0f;
+
+  uint4* yr = reinterpret_cast<uint4*>(y16_out + m * D);
+#pragma unroll
+  for (int c = 0; c < CACHE_VECS; ++c) {
+    const int idx = static_cast<int>(threadIdx.x) + c * 1024;
+    if (idx < d8_i) {
+      yr[idx] = float4x2_shift_to_half8(v0[c], v1[c], shift, fast_s, s_fast);
+    }
+  }
+}
+
 template <int ACT_TYPE, int EB_PER_COL>
 __global__ void __launch_bounds__(256) epilogue_act_mul_pack_f32_2pass_vec_kernel(
     const float* __restrict__ c_fp32,
@@ -631,6 +757,12 @@ cudaError_t launch_epilogue_act_mul_pack_f32(
           c_fp32, ea, eb, eb_scalar, y16_out, e_inv_out, M, D, target_exp);
     } else if (D8 <= 512) {
       epilogue_act_mul_pack_f32_1pass_kernel<ACT_TYPE, EB_PER_COL, 2><<<grid, 256, 0, stream>>>(
+          c_fp32, ea, eb, eb_scalar, y16_out, e_inv_out, M, D, target_exp);
+    } else if (D8 <= 2048) {
+      epilogue_act_mul_pack_f32_wide_1pass_kernel<ACT_TYPE, EB_PER_COL, 2><<<grid, 1024, 0, stream>>>(
+          c_fp32, ea, eb, eb_scalar, y16_out, e_inv_out, M, D, target_exp);
+    } else if (D8 <= 3072) {
+      epilogue_act_mul_pack_f32_wide_1pass_kernel<ACT_TYPE, EB_PER_COL, 3><<<grid, 1024, 0, stream>>>(
           c_fp32, ea, eb, eb_scalar, y16_out, e_inv_out, M, D, target_exp);
     } else {
       epilogue_act_mul_pack_f32_2pass_vec_kernel<ACT_TYPE, EB_PER_COL><<<grid, 256, 0, stream>>>(

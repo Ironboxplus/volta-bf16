@@ -66,6 +66,8 @@ cudaError_t row_exp_only(
     cudaStream_t stream);
 
 // In-place 2B->2B activation row quantization (CUDA-Graph safe).
+// 1-pass register-cached for K <= 4096 (256t) and 4096 < K <= 24576 (1024t),
+// 2-pass fallback for K > 24576 or unaligned inputs/strides.
 // Returns cudaErrorInvalidValue if max_rows > 1 && stride0 < K (overlapping rows).
 // When active_rows_ptr != nullptr, rows with row >= *active_rows_ptr exit early,
 // leaving both buf[row, :] and e_inv_out[row] unwritten.
@@ -115,7 +117,8 @@ cudaError_t fused_add_rmsnorm_pack(
     cudaStream_t stream);
 
 // Fused gated activation (0 = SiLU, 1 = GeLU-tanh) on BF16 [M, 2*D] + FP16 row packing [M, D].
-// Register-cached 1-pass for D <= 4096, 2-pass for D > 4096 or unaligned D.
+// Register-cached 1-pass for D <= 4096 (256t) and 4096 < D <= 24576 (1024t),
+// 2-pass fallback for D > 24576 or unaligned D/strides.
 cudaError_t fused_act_mul_pack(
     const __nv_bfloat16* gate_up, // [M, 2*D] (first D = gate, second D = up)
     __half* y16_out,              // [M, D]
@@ -268,7 +271,8 @@ cudaError_t epilogue_ldexp_2d_f32(
 
 // Fused FP32 GEMM ldexp epilogue + gated activation (0 = SiLU, 1 = GeLU-tanh) + FP16 row packing.
 // Eliminates epilogue_ldexp_2d + act_and_mul + quantize_rows HBM roundtrips in one kernel.
-// Register-cached 1-pass for D <= 4096, 2-pass L2-friendly for D > 4096 or unaligned D.
+// Register-cached 1-pass for D <= 4096 (256t) and 4096 < D <= 24576 (1024t),
+// 2-pass L2-friendly fallback for D > 24576 or unaligned D.
 cudaError_t epilogue_act_mul_pack_f32(
     const float* c_fp32,          // [M, 2*D] contiguous FP32 GEMM output (gate | up)
     const int16_t* ea,            // [M] input row exponent

@@ -1700,3 +1700,217 @@ def test_epilogue_act_mul_pack_f32_all_modes_extremes_and_graph():
         volta_bf16.epilogue_act_mul_pack_f32(torch.ones((4, 15), device="cuda", dtype=torch.float32), ea_sc[:4])
     with pytest.raises(RuntimeError):
         volta_bf16.epilogue_act_mul_pack_f32(c_sc, ea_sc, None, eb_scalar=0, act_type=5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_wide_1024t_quantize_rows_inplace_all_widths_stride_and_active_rows():
+    volta_bf16._ext.ext()
+    torch.manual_seed(180)
+
+    # Covers 256t 1-pass boundary (4096), 1024t CACHE_VECS=2 (8192/9728/10240/16384),
+    # 1024t CACHE_VECS=3 (18944/24576), and >24576 2-pass fallback (24584).
+    widths = (4096, 8192, 9728, 10240, 16384, 18944, 24576, 24584)
+    for K in widths:
+        R = 12
+        x = torch.randn((R, K), device="cuda", dtype=torch.bfloat16) * 2.5
+        x[0, :] = 0.0
+        x[1, :] = 1e35
+        x[2, :] = 2.0**-133  # exercises |shift| > 126 cold path (shift = +147)
+        x[3, 7] = float("nan")
+        x[3, K - 1] = -4.25
+        x[4, 0] = float("inf")
+        x[4, 1] = 1.5
+
+        y_ref, e_ref = torch.ops.volta_bf16.quantize_rows(x, 15)
+        buf = x.clone()
+        ver0 = buf._version
+        e_ip = torch.ops.volta_bf16.quantize_rows_inplace(buf, None, 15)
+        assert buf._version == ver0 + 1
+        assert torch.equal(e_ip, e_ref), f"K={K}: e_inv mismatch"
+        assert torch.equal(buf.view(torch.uint16), y_ref.view(torch.uint16)), f"K={K}: FP16 bits mismatch"
+
+    # Padded stride0 > K (both 16B-aligned wide 1-pass and unaligned stride fallback) without clobbering padding
+    for K, pad in ((8192, 16), (18944, 24), (24576, 8), (9728, 6)):
+        full = torch.randn((8, K + pad), device="cuda", dtype=torch.bfloat16)
+        full[:, K:] = -55.5
+        sub = full[:, :K]
+        assert sub.stride() == (K + pad, 1)
+        y_ref, e_ref = torch.ops.volta_bf16.quantize_rows(sub, 15)
+        e_ip = torch.ops.volta_bf16.quantize_rows_inplace(sub, None, 15)
+        assert torch.equal(e_ip, e_ref), f"K={K}, pad={pad}: e_inv mismatch"
+        assert torch.equal(sub.view(torch.uint16), y_ref.view(torch.uint16)), f"K={K}, pad={pad}: bits mismatch"
+        assert (full[:, K:] == -55.5).all(), f"K={K}, pad={pad}: padding clobbered"
+
+    # active_rows_ptr with poisoned non-canonical NaN tail rows across wide 1024t paths
+    for K in (4096, 8192, 9728, 10240, 16384, 18944, 24576):
+        max_rows = 16
+        active = 7
+        x = torch.randn((max_rows, K), device="cuda", dtype=torch.bfloat16)
+        nan_bits = (0x7FC1 + (torch.arange(K, device="cuda", dtype=torch.int32) % 30)).to(torch.uint16)
+        x[active:, :].view(torch.uint16).copy_(nan_bits.unsqueeze(0).expand(max_rows - active, K))
+        tail_orig = x[active:, :].view(torch.uint16).clone()
+
+        y_ref, e_ref = torch.ops.volta_bf16.quantize_rows(x[:active], 15)
+        active_t = torch.tensor([active], device="cuda", dtype=torch.int32)
+        buf = x.clone()
+        e_ip = torch.ops.volta_bf16.quantize_rows_inplace(buf, active_t, 15)
+        assert torch.equal(e_ip[:active], e_ref), f"K={K}: active e_inv mismatch"
+        assert torch.equal(buf[:active].view(torch.uint16), y_ref.view(torch.uint16)), f"K={K}: active bits mismatch"
+        assert torch.equal(buf[active:].view(torch.uint16), tail_orig), f"K={K}: poisoned tail clobbered"
+
+    # CUDA Graph capture & replay with dynamic active_rows_ptr on wide CACHE_VECS=3 path (K=18944)
+    max_rows, K = 16, 18944
+    g_buf = torch.randn((max_rows, K), device="cuda", dtype=torch.bfloat16)
+    g_active = torch.tensor([4], device="cuda", dtype=torch.int32)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            _ = torch.ops.volta_bf16.quantize_rows_inplace(g_buf, g_active, 15)
+    torch.cuda.current_stream().wait_stream(s)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        g_e = torch.ops.volta_bf16.quantize_rows_inplace(g_buf, g_active, 15)
+
+    for dyn_active in (0, 5, 13):
+        fresh = torch.randn((max_rows, K), device="cuda", dtype=torch.bfloat16)
+        fresh[dyn_active:, :] = float("nan")
+        tail_bits = fresh[dyn_active:, :].view(torch.uint16).clone()
+        g_buf.copy_(fresh)
+        g_active.fill_(dyn_active)
+        graph.replay()
+        torch.cuda.synchronize()
+        if dyn_active > 0:
+            y_r, e_r = torch.ops.volta_bf16.quantize_rows(fresh[:dyn_active], 15)
+            assert torch.equal(g_e[:dyn_active], e_r)
+            assert torch.equal(g_buf[:dyn_active].view(torch.uint16), y_r.view(torch.uint16))
+        assert torch.equal(g_buf[dyn_active:].view(torch.uint16), tail_bits)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_wide_1024t_fused_act_mul_pack_all_widths_and_strides():
+    volta_bf16._ext.ext()
+    torch.manual_seed(181)
+
+    widths = (4096, 8192, 9728, 10240, 16384, 18944, 24576, 24584)
+    for D in widths:
+        M = 6
+        gate_up = torch.randn((M, 2 * D), device="cuda", dtype=torch.bfloat16) * 2.0
+        gate_up[0, :] = 0.0
+        gate_up[1, :D] = 1e20
+        gate_up[1, D:] = 1.0
+        gate_up[2, :D] = 2.0**-133  # exercises cold shift > 126 path
+        gate_up[2, D:] = 1.0
+        gate_up[3, 13] = float("nan")
+        gate_up[3, D - 1] = 3.0
+
+        for act_type in (0, 1):
+            y16, e_inv = volta_bf16.fused_act_mul_pack(gate_up, act_type=act_type, target_exp=15)
+            assert y16.shape == (M, D) and y16.dtype == torch.float16
+            assert e_inv.shape == (M,) and e_inv.dtype == torch.int16
+
+            act_bf16_ref = _ref_act_mul_f32(gate_up[:, :D].float(), gate_up[:, D:].float(), act_type).bfloat16()
+            y16_ref, e_ref = volta_bf16.quantize_rows(act_bf16_ref, 15)
+            assert torch.equal(e_inv, e_ref), f"D={D}, act_type={act_type}: e_inv mismatch"
+            assert torch.equal(y16.view(torch.uint16), y16_ref.view(torch.uint16)), (
+                f"D={D}, act_type={act_type}: bitwise y16 mismatch"
+            )
+
+    # Non-contiguous padded row stride (sx0 > 2*D, aligned to 8) on wide 1024t paths
+    for D in (9728, 18944):
+        full = torch.randn((5, 2 * D + 16), device="cuda", dtype=torch.bfloat16)
+        sub = full[:, : 2 * D]
+        for act_type in (0, 1):
+            y16, e_inv = volta_bf16.fused_act_mul_pack(sub, act_type=act_type, target_exp=15)
+            act_bf16_ref = _ref_act_mul_f32(sub[:, :D].float(), sub[:, D:].float(), act_type).bfloat16()
+            y16_ref, e_ref = volta_bf16.quantize_rows(act_bf16_ref, 15)
+            assert torch.equal(e_inv, e_ref), f"strided D={D}, act={act_type}: e_inv mismatch"
+            assert torch.equal(y16.view(torch.uint16), y16_ref.view(torch.uint16)), (
+                f"strided D={D}, act={act_type}: y16 mismatch"
+            )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_wide_1024t_epilogue_act_mul_pack_f32_all_widths_and_eb_modes():
+    volta_bf16._ext.ext()
+    torch.manual_seed(182)
+
+    widths = (4096, 8192, 9728, 10240, 16384, 18944, 24576, 24584)
+    for D in widths:
+        M = 6
+        c = torch.randn((M, 2 * D), device="cuda", dtype=torch.float32)
+        ea = torch.randint(-12, 12, (M,), device="cuda", dtype=torch.int16)
+        # Edge rows: all-zero, cold-path |row_base_exp| > 126 (+140 and -140), and single NaN
+        c[0, :] = 0.0
+        c[1, :] = 2.0**-140
+        ea[1] = 140
+        c[2, :] = 2.0**120
+        ea[2] = -140
+        c[3, 9] = float("nan")
+        # Extreme tiny output row exercising cold output shift > 126 (nonzero FP32 subnormal -> FP16)
+        c[4, :] = 2.0**-58
+        ea[4] = -8
+
+        eb_scalar = -7
+        eb_dev1 = torch.tensor([eb_scalar], device="cuda", dtype=torch.int16)
+        eb_per_col = torch.randint(-10, 10, (2 * D,), device="cuda", dtype=torch.int16)
+
+        for act_type in (0, 1):
+            # eb_len == 0 (host scalar) and eb_len == 1 (device scalar)
+            y_s, e_s = volta_bf16.epilogue_act_mul_pack_f32(c, ea, None, eb_scalar=eb_scalar, act_type=act_type)
+            y_d1, e_d1 = volta_bf16.epilogue_act_mul_pack_f32(c, ea, eb_dev1, eb_scalar=0, act_type=act_type)
+            assert torch.equal(e_s, e_d1), f"D={D}, act={act_type}: scalar vs dev1 e_inv mismatch"
+            assert torch.equal(y_s.view(torch.uint16), y_d1.view(torch.uint16)), (
+                f"D={D}, act={act_type}: scalar vs dev1 y16 mismatch"
+            )
+
+            exp_s = ea.to(torch.int32)[:, None] + eb_scalar
+            g_s = torch.ldexp(c[:, :D].double(), exp_s).float()
+            u_s = torch.ldexp(c[:, D:].double(), exp_s).float()
+            val_s = _ref_act_mul_f32(g_s, u_s, act_type)
+            y_ref_s, e_ref_s = _ref_pack_f32_rows(val_s, target_exp=15)
+            assert torch.equal(e_s, e_ref_s), f"D={D}, act={act_type}: scalar e_inv mismatch"
+            assert torch.equal(y_s.view(torch.uint16), y_ref_s.view(torch.uint16)), (
+                f"D={D}, act={act_type}: scalar y16 mismatch"
+            )
+
+            # eb_len == 2*D (per-column weight exponents)
+            y_c, e_c = volta_bf16.epilogue_act_mul_pack_f32(c, ea, eb_per_col, eb_scalar=0, act_type=act_type)
+            exp_g = ea.to(torch.int32)[:, None] + eb_per_col[:D].to(torch.int32)[None, :]
+            exp_u = ea.to(torch.int32)[:, None] + eb_per_col[D:].to(torch.int32)[None, :]
+            g_c = torch.ldexp(c[:, :D].double(), exp_g).float()
+            u_c = torch.ldexp(c[:, D:].double(), exp_u).float()
+            val_c = _ref_act_mul_f32(g_c, u_c, act_type)
+            y_ref_c, e_ref_c = _ref_pack_f32_rows(val_c, target_exp=15)
+            assert torch.equal(e_c, e_ref_c), f"D={D}, act={act_type}: per-col e_inv mismatch"
+            assert torch.equal(y_c.view(torch.uint16), y_ref_c.view(torch.uint16)), (
+                f"D={D}, act={act_type}: per-col y16 mismatch"
+            )
+
+    # CUDA Graph capture & replay on wide CACHE_VECS=3 path (D=18944)
+    g_c = torch.randn((8, 2 * 18944), device="cuda", dtype=torch.float32)
+    g_ea = torch.randint(-8, 8, (8,), device="cuda", dtype=torch.int16)
+    g_eb1 = torch.tensor([-5], device="cuda", dtype=torch.int16)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            _ = volta_bf16.epilogue_act_mul_pack_f32(g_c, g_ea, g_eb1, 0, 1, 15)
+    torch.cuda.current_stream().wait_stream(s)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gy, ge = volta_bf16.epilogue_act_mul_pack_f32(g_c, g_ea, g_eb1, 0, 1, 15)
+
+    fresh_c = torch.randn_like(g_c) * 2.0
+    fresh_ea = torch.randint(-6, 6, (8,), device="cuda", dtype=torch.int16)
+    g_c.copy_(fresh_c)
+    g_ea.copy_(fresh_ea)
+    g_eb1.fill_(-9)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    ref_gy, ref_ge = volta_bf16.epilogue_act_mul_pack_f32(fresh_c, fresh_ea, g_eb1, 0, 1, 15)
+    assert torch.equal(ge, ref_ge)
+    assert torch.equal(gy.view(torch.uint16), ref_gy.view(torch.uint16))
