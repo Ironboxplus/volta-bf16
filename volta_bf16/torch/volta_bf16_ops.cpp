@@ -56,6 +56,11 @@ inline void check_target_exp(int64_t target_exp, const char* op_name) {
               "volta_bf16::", op_name, ": target_exp must satisfy |target_exp| <= 1000, got ", target_exp);
 }
 
+inline void check_eb_scalar(int64_t eb_scalar, const char* op_name) {
+  TORCH_CHECK(eb_scalar >= -32768 && eb_scalar <= 32768,
+              "volta_bf16::", op_name, ": eb_scalar must be in [-32768, 32768], got ", eb_scalar);
+}
+
 // ============================================================================
 // Thin ATen wrappers delegating 100% to volta_bf16::core::*
 // ============================================================================
@@ -221,6 +226,7 @@ void epilogue_ldexp_2d_cuda(
   const bool has_eb = eb.has_value() && eb->defined();
   TORCH_CHECK(!(has_eb && eb_scalar != 0),
               "epilogue_ldexp: eb and non-zero eb_scalar are mutually exclusive");
+  check_eb_scalar(eb_scalar, "epilogue_ldexp");
   if (has_eb) {
     TORCH_CHECK(eb->is_cuda() && eb->device() == c_fp32.device() && eb->scalar_type() == at::kShort &&
                     eb->dim() == 1 && eb->size(0) >= Nc,
@@ -1727,7 +1733,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> op_audit_groups_ro_cu
   auto has_nonfinite = at::empty({1}, x.options().dtype(at::kInt));
   at::Tensor ws;
   uint32_t* ws_ptr = nullptr;
-  if (num_groups > 0 && num_groups < 64 && group_elems > 65536) {
+  if (num_groups > 0 && num_groups <= 128 && group_elems > 65536) {
     ws = at::empty({num_groups}, x.options().dtype(at::kInt));
     ws_ptr = reinterpret_cast<uint32_t*>(ws.data_ptr<int32_t>());
   }
@@ -1847,6 +1853,7 @@ at::Tensor op_epilogue_ldexp_f32_cuda(
   const bool has_eb = eb.has_value() && eb->defined();
   TORCH_CHECK(!(has_eb && eb_scalar != 0),
               "epilogue_ldexp_f32: eb and non-zero eb_scalar are mutually exclusive");
+  check_eb_scalar(eb_scalar, "epilogue_ldexp_f32");
   at::Tensor eb_c;
   const int16_t* eb_ptr = nullptr;
   if (has_eb) {
@@ -2122,5 +2129,125 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             c10::cuda::getCurrentCUDAStream().stream()),
         "verify_swar_unpack_cuda");
     return std::make_tuple(e4m3_h, e5m2_h, e2m1_h, e8m0_f);
+  });
+  m.def("verify_format_bf16_helpers_cuda", [](
+      const at::Tensor& ldexp_in,
+      const at::Tensor& ldexp_exp,
+      const at::Tensor& vec_in,
+      const at::Tensor& target_exps) {
+    TORCH_CHECK(ldexp_in.is_cuda() && ldexp_in.scalar_type() == at::kFloat && ldexp_in.dim() == 1,
+                "verify_format_bf16_helpers_cuda: ldexp_in must be 1D CUDA float32");
+    TORCH_CHECK(ldexp_exp.is_cuda() && ldexp_exp.device() == ldexp_in.device() &&
+                    ldexp_exp.scalar_type() == at::kInt && ldexp_exp.sizes() == ldexp_in.sizes(),
+                "verify_format_bf16_helpers_cuda: ldexp_exp must match ldexp_in as CUDA int32");
+    TORCH_CHECK(vec_in.is_cuda() && vec_in.device() == ldexp_in.device() &&
+                    vec_in.scalar_type() == at::kBFloat16 && vec_in.dim() == 2 && vec_in.size(1) == 8,
+                "verify_format_bf16_helpers_cuda: vec_in must be [N, 8] CUDA bfloat16");
+    TORCH_CHECK(target_exps.is_cuda() && target_exps.device() == ldexp_in.device() &&
+                    target_exps.scalar_type() == at::kInt && target_exps.dim() == 1 &&
+                    target_exps.size(0) == vec_in.size(0),
+                "verify_format_bf16_helpers_cuda: target_exps must be [N] CUDA int32");
+    c10::cuda::CUDAGuard device_guard(ldexp_in.device());
+    auto li = ldexp_in.contiguous();
+    auto le = ldexp_exp.contiguous();
+    auto vi = vec_in.contiguous();
+    auto te = target_exps.contiguous();
+    const int64_t n_ldexp = li.size(0);
+    const int64_t n_vec = vi.size(0);
+    auto opts = li.options();
+    auto ldexp_out = at::empty({n_ldexp}, opts.dtype(at::kFloat));
+    auto out_fp16 = at::empty({n_vec, 8}, opts.dtype(at::kHalf));
+    auto out_exp = at::empty({n_vec}, opts.dtype(at::kShort));
+    auto out_inv_s = at::empty({n_vec}, opts.dtype(at::kFloat));
+    auto out_max_abs = at::empty({n_vec}, opts.dtype(at::kInt));
+    auto out_packed = at::empty({n_vec}, opts.dtype(at::kInt));
+    volta_bf16::check_cuda(
+        volta_bf16::core::test_format_bf16_helpers(
+            li.data_ptr<float>(),
+            le.data_ptr<int32_t>(),
+            ldexp_out.data_ptr<float>(),
+            n_ldexp,
+            reinterpret_cast<const __nv_bfloat16*>(vi.data_ptr()),
+            te.data_ptr<int32_t>(),
+            reinterpret_cast<__half*>(out_fp16.data_ptr()),
+            out_exp.data_ptr<int16_t>(),
+            out_inv_s.data_ptr<float>(),
+            reinterpret_cast<uint32_t*>(out_max_abs.data_ptr<int32_t>()),
+            reinterpret_cast<uint32_t*>(out_packed.data_ptr<int32_t>()),
+            n_vec,
+            c10::cuda::getCurrentCUDAStream().stream()),
+        "verify_format_bf16_helpers_cuda");
+    return std::make_tuple(ldexp_out, out_fp16, out_exp, out_inv_s, out_max_abs, out_packed);
+  });
+  m.def("epilogue_ldexp_f32_out", [](
+      const at::Tensor& c_fp32,
+      const at::Tensor& ea,
+      const std::optional<at::Tensor>& eb,
+      const std::optional<at::Tensor>& bias,
+      at::Tensor out,
+      double alpha,
+      int64_t eb_scalar) {
+    TORCH_CHECK(c_fp32.is_cuda() && c_fp32.scalar_type() == at::kFloat && c_fp32.dim() == 2,
+                "epilogue_ldexp_f32_out expects 2D CUDA float32 c_fp32");
+    TORCH_CHECK(out.is_cuda() && out.device() == c_fp32.device() &&
+                    out.scalar_type() == at::kFloat && out.dim() == 2 &&
+                    out.sizes() == c_fp32.sizes(),
+                "epilogue_ldexp_f32_out expects 2D CUDA float32 out matching c_fp32 shape");
+    TORCH_CHECK(!out.requires_grad(), "epilogue_ldexp_f32_out does not allow requires_grad=True out");
+    const bool is_inplace = (c_fp32.data_ptr() == out.data_ptr());
+    TORCH_CHECK(is_inplace || c_fp32.is_contiguous(),
+                "epilogue_ldexp_f32_out requires contiguous c_fp32 when out-of-place");
+    c10::cuda::CUDAGuard device_guard(c_fp32.device());
+    const int64_t M = c_fp32.size(0);
+    const int64_t Nc = c_fp32.size(1);
+    TORCH_CHECK(ea.is_cuda() && ea.device() == c_fp32.device() && ea.scalar_type() == at::kShort &&
+                    ea.dim() == 1 && ea.size(0) == M,
+                "epilogue_ldexp_f32_out: ea must be 1D int16 CUDA tensor with length M");
+    const bool has_eb = eb.has_value() && eb->defined();
+    TORCH_CHECK(!(has_eb && eb_scalar != 0),
+                "epilogue_ldexp_f32_out: eb and non-zero eb_scalar are mutually exclusive");
+    volta_bf16::check_eb_scalar(eb_scalar, "epilogue_ldexp_f32_out");
+    at::Tensor eb_c;
+    const int16_t* eb_ptr = nullptr;
+    if (has_eb) {
+      TORCH_CHECK(eb->is_cuda() && eb->device() == c_fp32.device() &&
+                      eb->scalar_type() == at::kShort && eb->dim() == 1 && eb->size(0) == Nc,
+                  "epilogue_ldexp_f32_out: eb must be 1D int16 CUDA tensor with length Nc");
+      eb_c = eb->contiguous();
+      eb_ptr = eb_c.data_ptr<int16_t>();
+    }
+    at::Tensor bias_c;
+    const __nv_bfloat16* bias_bf16_ptr = nullptr;
+    const float* bias_f32_ptr = nullptr;
+    if (bias.has_value() && bias->defined()) {
+      TORCH_CHECK(bias->is_cuda() && bias->device() == c_fp32.device() &&
+                      bias->dim() == 1 && bias->size(0) == Nc &&
+                      (bias->scalar_type() == at::kBFloat16 || bias->scalar_type() == at::kFloat),
+                  "epilogue_ldexp_f32_out: bias must be 1D bf16 or fp32 CUDA tensor with length Nc");
+      bias_c = bias->contiguous();
+      if (bias_c.scalar_type() == at::kBFloat16) {
+        bias_bf16_ptr = reinterpret_cast<const __nv_bfloat16*>(bias_c.data_ptr());
+      } else {
+        bias_f32_ptr = bias_c.data_ptr<float>();
+      }
+    }
+    auto ea_c = ea.contiguous();
+    volta_bf16::check_cuda(
+        volta_bf16::core::epilogue_ldexp_2d_f32(
+            c_fp32.data_ptr<float>(),
+            ea_c.data_ptr<int16_t>(),
+            eb_ptr,
+            bias_bf16_ptr,
+            bias_f32_ptr,
+            out.data_ptr<float>(),
+            M, Nc, out.stride(0), out.stride(1),
+            static_cast<float>(alpha),
+            c10::cuda::getCurrentCUDAStream().stream(),
+            static_cast<int>(eb_scalar)),
+        "epilogue_ldexp_f32_out");
+    if (auto* impl = out.unsafeGetTensorImpl()) {
+      impl->bump_version();
+    }
+    return out;
   });
 }

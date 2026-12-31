@@ -183,6 +183,7 @@ __device__ __forceinline__ bool is_bf16_pack_lossy(__nv_bfloat16 x, int shift) {
 // Fast device BF16 micro-scaling, branchless 3-step ldexp, & packed vector helpers
 // ---------------------------------------------------------------------------
 
+// Exact normal FP32 power of 2 (2^e). Precondition: e in [-126, 127].
 __device__ __forceinline__ float bf16_pow2_f32(int e) {
   return __uint_as_float(static_cast<uint32_t>(127 + e) << 23);
 }
@@ -262,15 +263,19 @@ __device__ __forceinline__ uint4 bf16_u4_scale_single_mul(const uint4& raw, floa
   return out;
 }
 
-// Cold-path preparation for zero, tiny subnormal (shift > 126), or non-finite rows.
-// Exact for |x| < 2^-111: x * 2^64 is an exact normal BF16 (lower 16 FP32 bits == 0).
+// Cold-path preparation for zero, tiny subnormal (shift > 126), extreme negative (shift < -126),
+// or non-finite rows. Pre-scales v in exact normal BF16 steps of 2^(+-64) and clamps extreme
+// shifts so bf16_pow2_f32(shift) always receives shift in [-126, 126] for ANY target_exp.
 __device__ __forceinline__ float bf16_prepare_cold_scale(uint4& v, int16_t e) {
   if (e == kBf16ZeroRowExp) {
     return 0.0f;
   }
-  int shift = -static_cast<int>(e);
-  if (shift > 126) {
-    const float s64 = bf16_pow2_f32(64);
+  // Finite non-zero BF16 has |x| in [2^-133, 2^128), so |shift| >= 318 saturates all finite lanes
+  // to +-Inf or +-0.0 in FP32 while preserving +-0.0, +-Inf, and NaN via positive pow2 steps.
+  int shift = max(-318, min(318, -static_cast<int>(e)));
+  while (shift > 126 || shift < -126) {
+    const bool pos = (shift > 126);
+    const float s64 = bf16_pow2_f32(pos ? 64 : -64);
     auto sh64 = [&](uint32_t w) -> uint32_t {
       const float f0 = __uint_as_float((w & 0xFFFFu) << 16) * s64;
       const float f1 = __uint_as_float(w & 0xFFFF0000u) * s64;
@@ -280,7 +285,7 @@ __device__ __forceinline__ float bf16_prepare_cold_scale(uint4& v, int16_t e) {
     v.y = sh64(v.y);
     v.z = sh64(v.z);
     v.w = sh64(v.w);
-    shift -= 64;
+    shift += pos ? -64 : 64;
   }
   return bf16_pow2_f32(shift);
 }

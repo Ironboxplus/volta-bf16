@@ -5,6 +5,7 @@
 #include "kernels.cuh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -14,6 +15,23 @@ namespace {
 
 __host__ __device__ __forceinline__ bool is_aligned8(const void* ptr) {
   return (reinterpret_cast<uintptr_t>(ptr) & 7u) == 0u;
+}
+
+// Splits finite non-zero alpha != 1.0f into m_alpha * 2^e_alpha so m_alpha stays near unity,
+// preventing premature FP32 overflow or subnormal precision loss before ldexpf.
+inline void split_alpha_frexp(float alpha, float& m_alpha, int& e_alpha) {
+  m_alpha = alpha;
+  e_alpha = 0;
+  if (alpha != 1.0f && alpha != 0.0f && std::isfinite(alpha)) {
+    m_alpha = std::frexp(alpha, &e_alpha);
+    if (m_alpha == 0.5f) {
+      m_alpha = 1.0f;
+      e_alpha -= 1;
+    } else if (m_alpha == -0.5f) {
+      m_alpha = -1.0f;
+      e_alpha -= 1;
+    }
+  }
 }
 
 // ============================================================================
@@ -40,17 +58,17 @@ __device__ __forceinline__ uint32_t epilogue_pair_to_bf16x2(
     float c1,
     int e0,
     int e1,
-    float alpha,
+    float m_alpha,
     float b0,
     float b1,
     float beta,
     bool has_bias) {
+  if (m_alpha != 1.0f) {
+    c0 *= m_alpha;
+    c1 *= m_alpha;
+  }
   float v0 = ldexpf(c0, e0);
   float v1 = ldexpf(c1, e1);
-  if (alpha != 1.0f) {
-    v0 *= alpha;
-    v1 *= alpha;
-  }
   if (has_bias) {
     v0 += beta * b0;
     v1 += beta * b1;
@@ -72,9 +90,9 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_vec_kernel(
     int64_t M,
     int64_t Nc,
     int64_t out_sm,
-    float alpha,
+    float m_alpha,
     float beta,
-    int eb_scalar) {
+    int exp_bias) {
   const int64_t Nc8 = Nc >> 3;
   const int64_t total8 = M * Nc8;
   const bool has_bias = (bias != nullptr && beta != 0.0f);
@@ -88,7 +106,7 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_vec_kernel(
 
     const float4 c0 = __ldg(reinterpret_cast<const float4*>(c_fp32 + m * Nc + n));
     const float4 c1 = __ldg(reinterpret_cast<const float4*>(c_fp32 + m * Nc + n + 4));
-    const int ea_m = static_cast<int>(__ldg(ea + m));
+    const int ea_m = static_cast<int>(__ldg(ea + m)) + exp_bias;
 
     int e0, e1, e2, e3, e4, e5, e6, e7;
     if (eb != nullptr) {
@@ -102,8 +120,7 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_vec_kernel(
       e6 = ea_m + static_cast<int>(static_cast<int16_t>(ev.w & 0xFFFFu));
       e7 = ea_m + static_cast<int>(static_cast<int16_t>(ev.w >> 16));
     } else {
-      const int e_const = ea_m + eb_scalar;
-      e0 = e1 = e2 = e3 = e4 = e5 = e6 = e7 = e_const;
+      e0 = e1 = e2 = e3 = e4 = e5 = e6 = e7 = ea_m;
     }
 
     float2 bf0 = make_float2(0.f, 0.f);
@@ -131,10 +148,10 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_vec_kernel(
     }
 
     uint4 packed;
-    packed.x = epilogue_pair_to_bf16x2(c0.x, c0.y, e0, e1, alpha, bf0.x, bf0.y, beta, has_bias);
-    packed.y = epilogue_pair_to_bf16x2(c0.z, c0.w, e2, e3, alpha, bf1.x, bf1.y, beta, has_bias);
-    packed.z = epilogue_pair_to_bf16x2(c1.x, c1.y, e4, e5, alpha, bf2.x, bf2.y, beta, has_bias);
-    packed.w = epilogue_pair_to_bf16x2(c1.z, c1.w, e6, e7, alpha, bf3.x, bf3.y, beta, has_bias);
+    packed.x = epilogue_pair_to_bf16x2(c0.x, c0.y, e0, e1, m_alpha, bf0.x, bf0.y, beta, has_bias);
+    packed.y = epilogue_pair_to_bf16x2(c0.z, c0.w, e2, e3, m_alpha, bf1.x, bf1.y, beta, has_bias);
+    packed.z = epilogue_pair_to_bf16x2(c1.x, c1.y, e4, e5, m_alpha, bf2.x, bf2.y, beta, has_bias);
+    packed.w = epilogue_pair_to_bf16x2(c1.z, c1.w, e6, e7, m_alpha, bf3.x, bf3.y, beta, has_bias);
     *reinterpret_cast<uint4*>(out + m * out_sm + n) = packed;
   }
 }
@@ -151,18 +168,19 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_general_kernel(
     int64_t Nc,
     int64_t out_sm,
     int64_t out_sn,
-    float alpha,
+    float m_alpha,
     float beta,
-    int eb_scalar) {
+    int exp_bias) {
   const int64_t total = M * Nc;
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < total;
        idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
     const int64_t m = idx / Nc;
     const int64_t n = idx - m * Nc;
-    const int exp_sum = static_cast<int>(ea[m]) + (eb ? static_cast<int>(eb[n]) : eb_scalar);
-    float v = ldexpf(c_fp32[idx], exp_sum);
-    if (alpha != 1.0f) v *= alpha;
+    float c = c_fp32[idx];
+    if (m_alpha != 1.0f) c *= m_alpha;
+    const int exp_sum = static_cast<int>(ea[m]) + exp_bias + (eb ? static_cast<int>(eb[n]) : 0);
+    float v = ldexpf(c, exp_sum);
     if (bias != nullptr && beta != 0.0f) {
       v += beta * __bfloat162float(bias[m * bias_sm + n * bias_sn]);
     }
@@ -212,19 +230,21 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_3d_kernel(
 // 2. Exact FP32 output epilogue: ldexpf(c * alpha, ea[m] + (eb ? eb[n] : eb_scalar)) + bias
 // ============================================================================
 
+// Note: c_fp32 and out_f32 intentionally omit __restrict__ and __ldg on c_fp32 so in-place
+// c_fp32 == out_f32 execution is strictly UB-free.
 template <int BIAS_MODE>  // 0 = none, 1 = bf16, 2 = f32
 __global__ void __launch_bounds__(256) epilogue_ldexp_2d_f32_vec_kernel(
-    const float* __restrict__ c_fp32,
+    const float* c_fp32,
     const int16_t* __restrict__ ea,
     const int16_t* __restrict__ eb,
     const __nv_bfloat16* __restrict__ bias_bf16,
     const float* __restrict__ bias_f32,
-    float* __restrict__ out_f32,
+    float* out_f32,
     int64_t M,
     int64_t Nc,
     int64_t out_sm,
-    float alpha,
-    int eb_scalar) {
+    float m_alpha,
+    int exp_bias) {
   const int64_t Nc4 = Nc >> 2;
   const int64_t total4 = M * Nc4;
 
@@ -235,15 +255,15 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_f32_vec_kernel(
     const int64_t n4 = idx - m * Nc4;
     const int64_t n = n4 << 2;
 
-    float4 c = __ldg(reinterpret_cast<const float4*>(c_fp32 + m * Nc + n));
-    if (alpha != 1.0f) {
-      c.x *= alpha;
-      c.y *= alpha;
-      c.z *= alpha;
-      c.w *= alpha;
+    float4 c = *reinterpret_cast<const float4*>(c_fp32 + m * Nc + n);
+    if (m_alpha != 1.0f) {
+      c.x *= m_alpha;
+      c.y *= m_alpha;
+      c.z *= m_alpha;
+      c.w *= m_alpha;
     }
 
-    const int ea_m = static_cast<int>(__ldg(ea + m));
+    const int ea_m = static_cast<int>(__ldg(ea + m)) + exp_bias;
     int e0, e1, e2, e3;
     if (eb != nullptr) {
       const uint2 ev = __ldg(reinterpret_cast<const uint2*>(eb + n));
@@ -252,7 +272,7 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_f32_vec_kernel(
       e2 = ea_m + static_cast<int>(static_cast<int16_t>(ev.y & 0xFFFFu));
       e3 = ea_m + static_cast<int>(static_cast<int16_t>(ev.y >> 16));
     } else {
-      e0 = e1 = e2 = e3 = ea_m + eb_scalar;
+      e0 = e1 = e2 = e3 = ea_m;
     }
 
     float4 out;
@@ -283,18 +303,18 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_f32_vec_kernel(
 
 template <int BIAS_MODE>
 __global__ void __launch_bounds__(256) epilogue_ldexp_2d_f32_general_kernel(
-    const float* __restrict__ c_fp32,
+    const float* c_fp32,
     const int16_t* __restrict__ ea,
     const int16_t* __restrict__ eb,
     const __nv_bfloat16* __restrict__ bias_bf16,
     const float* __restrict__ bias_f32,
-    float* __restrict__ out_f32,
+    float* out_f32,
     int64_t M,
     int64_t Nc,
     int64_t out_sm,
     int64_t out_sn,
-    float alpha,
-    int eb_scalar) {
+    float m_alpha,
+    int exp_bias) {
   const int64_t total = M * Nc;
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < total;
@@ -302,9 +322,9 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_f32_general_kernel(
     const int64_t m = idx / Nc;
     const int64_t n = idx - m * Nc;
     float c = c_fp32[idx];
-    if (alpha != 1.0f) c *= alpha;
-    const int e = static_cast<int>(__ldg(ea + m)) +
-                  (eb != nullptr ? static_cast<int>(__ldg(eb + n)) : eb_scalar);
+    if (m_alpha != 1.0f) c *= m_alpha;
+    const int e = static_cast<int>(__ldg(ea + m)) + exp_bias +
+                  (eb != nullptr ? static_cast<int>(__ldg(eb + n)) : 0);
     float v = ldexpf(c, e);
     if constexpr (BIAS_MODE == 1) {
       v += __bfloat162float(__ldg(bias_bf16 + n));
@@ -327,9 +347,9 @@ cudaError_t launch_epilogue_ldexp_2d_f32(
     int64_t Nc,
     int64_t out_sm,
     int64_t out_sn,
-    float alpha,
+    float m_alpha,
     cudaStream_t stream,
-    int eb_scalar) {
+    int exp_bias) {
   const bool vec_ok =
       ((Nc & 3) == 0) && (out_sn == 1) && ((out_sm & 3) == 0) &&
       is_aligned16(c_fp32) && is_aligned16(out_f32) &&
@@ -340,12 +360,12 @@ cudaError_t launch_epilogue_ldexp_2d_f32(
     const int64_t total4 = M * (Nc >> 2);
     const int blocks = static_cast<int>(std::min<int64_t>((total4 + 255) / 256, 4096));
     epilogue_ldexp_2d_f32_vec_kernel<BIAS_MODE><<<blocks, 256, 0, stream>>>(
-        c_fp32, ea, eb, bias_bf16, bias_f32, out_f32, M, Nc, out_sm, alpha, eb_scalar);
+        c_fp32, ea, eb, bias_bf16, bias_f32, out_f32, M, Nc, out_sm, m_alpha, exp_bias);
   } else {
     const int64_t total = M * Nc;
     const int blocks = static_cast<int>(std::min<int64_t>((total + 255) / 256, 4096));
     epilogue_ldexp_2d_f32_general_kernel<BIAS_MODE><<<blocks, 256, 0, stream>>>(
-        c_fp32, ea, eb, bias_bf16, bias_f32, out_f32, M, Nc, out_sm, out_sn, alpha, eb_scalar);
+        c_fp32, ea, eb, bias_bf16, bias_f32, out_f32, M, Nc, out_sm, out_sn, m_alpha, exp_bias);
   }
   return cudaGetLastError();
 }
@@ -386,7 +406,14 @@ cudaError_t epilogue_ldexp_2d(
     float beta,
     cudaStream_t stream,
     int eb_scalar) {
-  if (M <= 0 || Nc <= 0) return cudaSuccess;
+  if (M < 0 || Nc < 0) return cudaErrorInvalidValue;
+  if (eb != nullptr && eb_scalar != 0) return cudaErrorInvalidValue;
+  if (M == 0 || Nc == 0) return cudaSuccess;
+  float m_alpha = alpha;
+  int e_alpha = 0;
+  split_alpha_frexp(alpha, m_alpha, e_alpha);
+  const int exp_bias = eb_scalar + e_alpha;
+
   const bool vec_ok = ((Nc & 7) == 0) && (out_sn == 1) && ((out_sm & 7) == 0) &&
                       is_aligned16(out) && is_aligned16(c_fp32) &&
                       (eb == nullptr || is_aligned16(eb)) &&
@@ -396,12 +423,12 @@ cudaError_t epilogue_ldexp_2d(
     const int64_t total8 = M * (Nc >> 3);
     const int blocks = static_cast<int>(std::min<int64_t>((total8 + 255) / 256, 4096));
     epilogue_ldexp_2d_vec_kernel<<<blocks, 256, 0, stream>>>(
-        c_fp32, ea, eb, bias, bias_sm, bias_sn, out, M, Nc, out_sm, alpha, beta, eb_scalar);
+        c_fp32, ea, eb, bias, bias_sm, bias_sn, out, M, Nc, out_sm, m_alpha, beta, exp_bias);
   } else {
     const int64_t total = M * Nc;
     const int blocks = static_cast<int>(std::min<int64_t>((total + 255) / 256, 4096));
     epilogue_ldexp_2d_general_kernel<<<blocks, 256, 0, stream>>>(
-        c_fp32, ea, eb, bias, bias_sm, bias_sn, out, M, Nc, out_sm, out_sn, alpha, beta, eb_scalar);
+        c_fp32, ea, eb, bias, bias_sm, bias_sn, out, M, Nc, out_sm, out_sn, m_alpha, beta, exp_bias);
   }
   return cudaGetLastError();
 }
@@ -420,19 +447,28 @@ cudaError_t epilogue_ldexp_2d_f32(
     float alpha,
     cudaStream_t stream,
     int eb_scalar) {
+  if (M < 0 || Nc < 0) return cudaErrorInvalidValue;
   if (bias_bf16 != nullptr && bias_f32 != nullptr) return cudaErrorInvalidValue;
   if (eb != nullptr && eb_scalar != 0) return cudaErrorInvalidValue;
-  if (M <= 0 || Nc <= 0) return cudaSuccess;
+  if (c_fp32 != nullptr && c_fp32 == out_f32 && (out_sn != 1 || (M > 1 && out_sm != Nc))) {
+    return cudaErrorInvalidValue;
+  }
+  if (M == 0 || Nc == 0) return cudaSuccess;
+  float m_alpha = alpha;
+  int e_alpha = 0;
+  split_alpha_frexp(alpha, m_alpha, e_alpha);
+  const int exp_bias = eb_scalar + e_alpha;
+
   if (bias_bf16 != nullptr) {
     return launch_epilogue_ldexp_2d_f32<1>(
-        c_fp32, ea, eb, bias_bf16, nullptr, out_f32, M, Nc, out_sm, out_sn, alpha, stream, eb_scalar);
+        c_fp32, ea, eb, bias_bf16, nullptr, out_f32, M, Nc, out_sm, out_sn, m_alpha, stream, exp_bias);
   }
   if (bias_f32 != nullptr) {
     return launch_epilogue_ldexp_2d_f32<2>(
-        c_fp32, ea, eb, nullptr, bias_f32, out_f32, M, Nc, out_sm, out_sn, alpha, stream, eb_scalar);
+        c_fp32, ea, eb, nullptr, bias_f32, out_f32, M, Nc, out_sm, out_sn, m_alpha, stream, exp_bias);
   }
   return launch_epilogue_ldexp_2d_f32<0>(
-      c_fp32, ea, eb, nullptr, nullptr, out_f32, M, Nc, out_sm, out_sn, alpha, stream, eb_scalar);
+      c_fp32, ea, eb, nullptr, nullptr, out_f32, M, Nc, out_sm, out_sn, m_alpha, stream, exp_bias);
 }
 
 cudaError_t epilogue_ldexp_3d(

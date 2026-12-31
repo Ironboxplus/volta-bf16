@@ -810,7 +810,7 @@ cudaError_t audit_groups_bf16_to_fp16_ro(
 
   const bool vec_ok = ((group_elems & 7) == 0) && is_aligned16(x);
   const bool use_multi_cta =
-      (num_groups < 64) && (group_elems > 65536) && (group_max_bits_ws != nullptr);
+      (num_groups <= 128) && (group_elems > 65536) && (group_max_bits_ws != nullptr);
 
   if (use_multi_cta) {
     err = cudaMemsetAsync(
@@ -864,7 +864,7 @@ cudaError_t convert_groups_bf16_to_fp16_inplace(
   if (num_groups == 0 || group_elems == 0) return cudaSuccess;
 
   const bool vec_ok = ((group_elems & 7) == 0) && is_aligned16(x_buf);
-  if (num_groups < 64) {
+  if (num_groups <= 128) {
     const int64_t work = vec_ok ? (group_elems >> 3) : group_elems;
     const int max_bpg = std::max<int>(1, static_cast<int>(2048 / num_groups));
     const int bpg = static_cast<int>(

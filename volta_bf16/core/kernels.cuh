@@ -67,6 +67,8 @@ cudaError_t row_exp_only(
 
 // In-place 2B->2B activation row quantization (CUDA-Graph safe).
 // Returns cudaErrorInvalidValue if max_rows > 1 && stride0 < K (overlapping rows).
+// When active_rows_ptr != nullptr, rows with row >= *active_rows_ptr exit early,
+// leaving both buf[row, :] and e_inv_out[row] unwritten.
 cudaError_t quantize_rows_inplace(
     __nv_bfloat16* buf,
     int16_t* e_inv_out,
@@ -92,7 +94,7 @@ cudaError_t audit_groups_bf16_to_fp16_ro(
     uint64_t* loss_count_out,       // [1]
     uint32_t* max_abs_err_bits_out, // [1] (float bits via atomicMax)
     uint32_t* has_nonfinite_out,    // [1] (0 or 1)
-    uint32_t* group_max_bits_ws,    // [num_groups] scratch (only used when multi-CTA)
+    uint32_t* group_max_bits_ws,    // [num_groups] scratch (used when num_groups <= 128 && group_elems > 65536)
     int target_exp,
     cudaStream_t stream);
 
@@ -172,6 +174,7 @@ cudaError_t accumulate_ldexp_2d(
     cudaStream_t stream);
 
 // When eb == nullptr, uses ea[m] + eb_scalar with zero eb HBM reads and full BF16 overflow immunity.
+// Returns cudaErrorInvalidValue if M < 0 || Nc < 0, or if eb != nullptr && eb_scalar != 0.
 cudaError_t epilogue_ldexp_2d(
     const float* c_fp32,
     const int16_t* ea,
@@ -190,7 +193,9 @@ cudaError_t epilogue_ldexp_2d(
     int eb_scalar = 0);
 
 // Exact FP32 output epilogue: out_f32[m, n] = ldexpf(c * alpha, ea[m] + (eb ? eb[n] : eb_scalar)) + bias.
-// bias_bf16 and bias_f32 are mutually exclusive (returns cudaErrorInvalidValue if both non-null).
+// Supports in-place execution (c_fp32 == out_f32) when contiguous: out_sn == 1 && (M <= 1 || out_sm == Nc).
+// Returns cudaErrorInvalidValue if M < 0 || Nc < 0, if both bias_bf16 and bias_f32 are non-null,
+// if eb != nullptr && eb_scalar != 0, or if in-place stride preconditions are violated.
 cudaError_t epilogue_ldexp_2d_f32(
     const float* c_fp32,
     const int16_t* ea,

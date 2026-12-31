@@ -1037,3 +1037,275 @@ def test_epilogue_ldexp_f32_exact_biases_and_extreme_range():
     eb_small = torch.zeros((8,), device="cuda", dtype=torch.int16)
     with pytest.raises(RuntimeError, match="mutually exclusive"):
         torch.ops.volta_bf16.epilogue_ldexp_f32(c_small, ea_small, eb_small, None, 1.0, 5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_format_bf16_helpers_gpu_self_test():
+    mod = volta_bf16._ext.ext()
+    bf16_max = float(torch.finfo(torch.bfloat16).max)
+    bf16_sub_min = 2.0**-133
+
+    # 1. bf16_ldexp_3step across normal, subnormal, extreme shifts, +-0.0, +-Inf, NaN
+    ldexp_cases = [
+        (1.5, 0),
+        (1.5, 126),
+        (1.5, -126),
+        (1.5, 127),
+        (1.5, -127),
+        (bf16_sub_min, 147),
+        (bf16_sub_min, 192),
+        (bf16_sub_min, 253),
+        (bf16_sub_min, 378),
+        (bf16_max, -128),
+        (bf16_max, -253),
+        (bf16_max, -378),
+        (-bf16_max, -378),
+        (0.0, 200),
+        (-0.0, -200),
+        (float("inf"), -200),
+        (float("-inf"), 200),
+        (float("nan"), 15),
+    ]
+    ldexp_in = torch.tensor([x for x, _ in ldexp_cases], device="cuda", dtype=torch.float32)
+    ldexp_exp = torch.tensor([e for _, e in ldexp_cases], device="cuda", dtype=torch.int32)
+
+    # 2. Vector helpers & bf16_prepare_cold_scale across target_exp = 15, 0, 60, -200, +200
+    neg_zero = torch.tensor([0x8000], dtype=torch.uint16).view(torch.bfloat16).item()
+    vec_specs = [
+        # (target_exp, 8 bf16 values)
+        (15, [1.5, -2.25, 0.0, neg_zero, 4.0, -0.5, 0.125, -3.5]),
+        (15, [0.0, neg_zero, 0.0, neg_zero, 0.0, 0.0, neg_zero, 0.0]),  # strictly all-zero -> kBf16ZeroRowExp
+        (15, [bf16_sub_min, -bf16_sub_min, 0.0, neg_zero, bf16_sub_min, 0.0, 0.0, 0.0]),  # shift=+147
+        (15, [bf16_max, -bf16_max, 0.0, neg_zero, 2.0**120, -2.0**120, 1.0, 0.0]),
+        (15, [1.0, float("nan"), -4.0, float("inf"), float("-inf"), 0.0, neg_zero, 2.0]),  # mixed finite + nf
+        (15, [float("nan"), float("inf"), float("-inf"), float("nan"), float("inf"), float("-inf"), float("nan"), float("inf")]),
+        (0, [bf16_max, -bf16_max, 0.0, neg_zero, 2.0**120, -2.0**120, 2.0**127, 0.0]),  # e=+128, shift=-128 < -126!
+        (0, [bf16_sub_min, -bf16_sub_min, 0.0, neg_zero, bf16_sub_min, 0.0, 0.0, 0.0]),  # e=-132, shift=+132 > 126!
+        (0, [1.5, -2.0, 0.0, neg_zero, 0.5, -0.25, 3.0, -1.0]),
+        (60, [bf16_sub_min, -bf16_sub_min, 0.0, neg_zero, bf16_sub_min, 0.0, 0.0, 0.0]),  # e=-192, shift=+192 (2 steps!)
+        (60, [bf16_max, -bf16_max, 0.0, neg_zero, 2.0**120, 0.0, 0.0, 0.0]),  # e=+68, shift=-68
+        (-200, [bf16_max, -bf16_max, 0.0, neg_zero, float("inf"), float("-inf"), float("nan"), 1.0]),  # shift=-328 -> clamp -318
+        (200, [bf16_sub_min, -bf16_sub_min, 0.0, neg_zero, float("inf"), float("-inf"), float("nan"), bf16_sub_min]),  # shift=+332 -> clamp +318
+    ]
+    vec_in = torch.tensor([vals for _, vals in vec_specs], device="cuda", dtype=torch.bfloat16)
+    # Preserve exact -0.0 bit pattern in lane 3 (and lane 1 of all-zero row)
+    for row_idx, (_, vals) in enumerate(vec_specs):
+        bits = [
+            0x8000 if (v == 0.0 and struct.pack("<f", v)[3] == 0x80) else int(torch.tensor(v, dtype=torch.bfloat16).view(torch.uint16).item())
+            for v in vals
+        ]
+        vec_in[row_idx].view(torch.uint16).copy_(torch.tensor(bits, device="cuda", dtype=torch.uint16))
+    target_exps = torch.tensor([te for te, _ in vec_specs], device="cuda", dtype=torch.int32)
+
+    ldexp_out, out_fp16, out_exp, out_inv_s, out_max_abs, out_packed = mod.verify_format_bf16_helpers_cuda(
+        ldexp_in, ldexp_exp, vec_in, target_exps
+    )
+
+    # Verify bf16_ldexp_3step
+    ldexp_out_cpu = ldexp_out.cpu()
+    for i, (x, e) in enumerate(ldexp_cases):
+        got = ldexp_out_cpu[i]
+        ref = torch.ldexp(torch.tensor(x, dtype=torch.float64), torch.tensor(e, dtype=torch.int32)).float()
+        if torch.isnan(ref):
+            assert torch.isnan(got), f"ldexp case {i} expected NaN, got {got}"
+        else:
+            assert got.view(torch.int32).item() == ref.view(torch.int32).item(), (
+                f"ldexp case {i} ({x}, {e}): got {got.item()}, ref {ref.item()}"
+            )
+
+    # Verify bf16_u4_max_abs, bf16_u4_scan_max_and_nf, bf16_combine_max_nf, bf16_packed_to_row_exp,
+    # bf16_prepare_cold_scale, and bf16_u4_scale_single_mul
+    assert torch.isfinite(out_inv_s).all(), f"Non-finite inv_s returned: {out_inv_s.cpu().tolist()}"
+    assert (out_packed != -1).all(), "bf16_combine_max_nf disagreed with bf16_u4_scan_max_and_nf"
+
+    vec_cpu = vec_in.cpu()
+    fp16_cpu = out_fp16.cpu()
+    exp_cpu = out_exp.cpu().tolist()
+    max_abs_cpu = out_max_abs.cpu().tolist()
+    packed_cpu = out_packed.cpu().tolist()
+
+    for r, (te, _) in enumerate(vec_specs):
+        raw_u16 = vec_cpu[r].view(torch.uint16).tolist()
+        abs_u16 = [u & 0x7FFF for u in raw_u16]
+        assert max_abs_cpu[r] == max(abs_u16), f"row {r}: max_abs mismatch"
+
+        fin_abs = [a for a in abs_u16 if a < 0x7F80]
+        has_nf = 1 if any(a >= 0x7F80 for a in abs_u16) else 0
+        expected_max_fin = max(fin_abs) if fin_abs else 0
+        assert packed_cpu[r] == (expected_max_fin | (has_nf << 16)), f"row {r}: packed mismatch"
+
+        if expected_max_fin == 0:
+            expected_e = 0 if has_nf else -32768
+            shift_ref = 0
+        else:
+            amax_f32 = struct.unpack("<f", struct.pack("<I", expected_max_fin << 16))[0]
+            _, frexp_e = torch.frexp(torch.tensor(amax_f32, dtype=torch.float32))
+            expected_e = int(frexp_e.item()) - te
+            shift_ref = -expected_e
+        assert exp_cpu[r] == expected_e, f"row {r} (te={te}): exp got {exp_cpu[r]}, expected {expected_e}"
+
+        ref_h = torch.ldexp(vec_cpu[r].double(), torch.tensor(shift_ref, dtype=torch.int32)).float().to(torch.float16)
+        got_h = fp16_cpu[r]
+        for c in range(8):
+            if torch.isnan(ref_h[c]):
+                assert torch.isnan(got_h[c]), f"row {r} col {c}: expected NaN"
+            else:
+                assert got_h[c].view(torch.uint16).item() == ref_h[c].view(torch.uint16).item(), (
+                    f"row {r} col {c} (te={te}): got 0x{got_h[c].view(torch.uint16).item():04X} "
+                    f"({got_h[c].item()}), ref 0x{ref_h[c].view(torch.uint16).item():04X} ({ref_h[c].item()})"
+                )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_epilogue_ldexp_f32_inplace_strided_and_extreme_alpha():
+    mod = volta_bf16._ext.ext()
+    torch.manual_seed(110)
+
+    # 1. In-place c == out (both vec Nc%4==0 and scalar Nc%4!=0, all bias modes, eb & eb_scalar)
+    for M, N in ((32, 128), (17, 131)):
+        c = torch.randn((M, N), device="cuda", dtype=torch.float32)
+        ea = torch.randint(-20, 20, (M,), device="cuda", dtype=torch.int16)
+        eb = torch.randint(-20, 20, (N,), device="cuda", dtype=torch.int16)
+        b_bf16 = torch.randn((N,), device="cuda", dtype=torch.bfloat16)
+        b_f32 = torch.randn((N,), device="cuda", dtype=torch.float32)
+        for eb_arg, eb_s in ((eb, 0), (None, -11)):
+            for bias in (None, b_bf16, b_f32):
+                ref = torch.ops.volta_bf16.epilogue_ldexp_f32(c, ea, eb_arg, bias, 0.75, eb_s)
+                buf = c.clone()
+                ver0 = buf._version
+                mod.epilogue_ldexp_f32_out(buf, ea, eb_arg, bias, buf, 0.75, eb_s)
+                assert buf._version == ver0 + 1
+                assert torch.equal(buf, ref), f"In-place mismatch M={M}, N={N}"
+
+    # 2. Non-contiguous out (padded out_sm aligned & unaligned, and non-unit out_sn == 2) without clobber
+    c16 = torch.randn((16, 32), device="cuda", dtype=torch.float32)
+    ea16 = torch.randint(-15, 15, (16,), device="cuda", dtype=torch.int16)
+    eb32 = torch.randint(-15, 15, (32,), device="cuda", dtype=torch.int16)
+    b32 = torch.randn((32,), device="cuda", dtype=torch.float32)
+    ref16 = torch.ops.volta_bf16.epilogue_ldexp_f32(c16, ea16, eb32, b32, 0.625, 0)
+
+    for full_cols in (36, 34):  # out_sm%4==0 (vec) and out_sm%4!=0 (general)
+        full_out = torch.full((16, full_cols), -999.0, device="cuda", dtype=torch.float32)
+        sub_out = full_out[:, :32]
+        mod.epilogue_ldexp_f32_out(c16, ea16, eb32, b32, sub_out, 0.625, 0)
+        assert torch.equal(sub_out, ref16)
+        assert (full_out[:, 32:] == -999.0).all()
+
+    strided_full = torch.full((16, 64), 777.0, device="cuda", dtype=torch.float32)
+    strided_out = strided_full[:, ::2]  # out_sn == 2
+    mod.epilogue_ldexp_f32_out(c16, ea16, eb32, b32, strided_out, 0.625, 0)
+    assert torch.equal(strided_out, ref16)
+    assert (strided_full[:, 1::2] == 777.0).all()
+
+    # 3. Invalid in-place c == out stride preconditions must be rejected
+    bad_sm_full = torch.randn((4, 20), device="cuda", dtype=torch.float32)
+    bad_sm = bad_sm_full[:, :16]
+    ea4 = torch.zeros((4,), device="cuda", dtype=torch.int16)
+    with pytest.raises(RuntimeError):
+        mod.epilogue_ldexp_f32_out(bad_sm, ea4, None, None, bad_sm, 1.0, 0)
+
+    bad_sn_full = torch.randn((4, 32), device="cuda", dtype=torch.float32)
+    bad_sn = bad_sn_full[:, ::2]
+    with pytest.raises(RuntimeError):
+        mod.epilogue_ldexp_f32_out(bad_sn, ea4, None, None, bad_sn, 1.0, 0)
+
+    # 4. Out-of-range eb_scalar rejected on both epilogues
+    with pytest.raises(RuntimeError, match="eb_scalar"):
+        torch.ops.volta_bf16.epilogue_ldexp(c16, ea16, None, None, 1.0, 0.0, 40000)
+    with pytest.raises(RuntimeError, match="eb_scalar"):
+        torch.ops.volta_bf16.epilogue_ldexp_f32(c16, ea16, None, None, 1.0, -40000)
+
+    # 5. Extreme alpha splitting on BOTH epilogue_ldexp (BF16) and epilogue_ldexp_f32 (FP32)
+    #    - alpha=1e20, e=-100 with c=1e20 (naive c*alpha=1e40 overflows FP32!)
+    #    - alpha=2^-140, e=+140 with c=1.5 and c=2^-20 (naive ldexp(c,+140) overflows; naive c*alpha underflows!)
+    extreme_cases = [
+        (1e20, 1e20, -100),
+        (-1.5e20, 1e20, -100),
+        (1.5, 2.0**-140, 140),
+        (2.0**-20, 2.0**-140, 140),
+        (-1.25, -(2.0**-140), 140),
+    ]
+    for M, N in ((16, 64), (7, 19)):  # both vec and general paths
+        for c_val, alpha, total_e in extreme_cases:
+            c_ext = torch.full((M, N), c_val, device="cuda", dtype=torch.float32)
+            ea_half = total_e // 2
+            eb_half = total_e - ea_half
+            ea_ext = torch.full((M,), ea_half, device="cuda", dtype=torch.int16)
+            eb_ext = torch.full((N,), eb_half, device="cuda", dtype=torch.int16)
+            alpha_f32 = float(torch.tensor(alpha, dtype=torch.float32).item())
+            ref_f32 = torch.ldexp(
+                c_ext.double() * alpha_f32,
+                torch.tensor(total_e, device="cuda", dtype=torch.int32),
+            ).float()
+            ref_bf16 = ref_f32.bfloat16()
+
+            # Test both eb vector and eb_scalar on BOTH epilogues
+            for eb_arg, eb_s in ((eb_ext, 0), (None, eb_half)):
+                out_f32 = torch.ops.volta_bf16.epilogue_ldexp_f32(c_ext, ea_ext, eb_arg, None, alpha, eb_s)
+                assert torch.isfinite(out_f32).all()
+                assert torch.equal(out_f32, ref_f32), f"f32 mismatch M={M} N={N} c={c_val} alpha={alpha} e={total_e}"
+
+                out_bf16 = torch.ops.volta_bf16.epilogue_ldexp(c_ext, ea_ext, eb_arg, None, alpha, 0.0, eb_s)
+                assert torch.isfinite(out_bf16).all()
+                assert torch.equal(out_bf16.view(torch.uint16), ref_bf16.view(torch.uint16)), (
+                    f"bf16 mismatch M={M} N={N} c={c_val} alpha={alpha} e={total_e}"
+                )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_quantize_rows_inplace_aligned_base_unaligned_stride0():
+    volta_bf16._ext.ext()
+    torch.manual_seed(120)
+
+    # is_aligned16(buf) == True && K % 8 == 0 && stride0 % 8 != 0 must safely use scalar path
+    full = torch.randn((16, 70), device="cuda", dtype=torch.bfloat16)
+    full[:, 64:] = 33.5
+    sub = full[:, :64]
+    assert sub.data_ptr() % 16 == 0 and sub.shape == (16, 64) and sub.stride() == (70, 1)
+
+    y_ref, e_ref = torch.ops.volta_bf16.quantize_rows(sub, 15)
+    e_ip = torch.ops.volta_bf16.quantize_rows_inplace(sub, None, 15)
+    assert torch.equal(e_ip, e_ref)
+    assert torch.equal(sub.view(torch.uint16), y_ref.view(torch.uint16))
+    assert (full[:, 64:] == 33.5).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_audit_and_convert_groups_gt_65535_and_128_multi_cta():
+    volta_bf16._ext.ext()
+    torch.manual_seed(130)
+
+    # 1. G = 70000 (> 65535 CUDA gridDim.y limit) for both aligned vec & unaligned general paths
+    for group_elems in (16, 13):
+        x = torch.randn((70000, group_elems), device="cuda", dtype=torch.bfloat16)
+        orig_bits = x.view(torch.uint16).clone()
+        ew, loss_c, max_err, has_nf = torch.ops.volta_bf16.audit_groups_ro(x, 70000, 15)
+        assert torch.equal(x.view(torch.uint16), orig_bits)
+        ref_ew, ref_loss, ref_err, ref_nf = _ref_audit_groups(x, 70000, 15)
+        assert torch.equal(ew.cpu(), ref_ew)
+        assert int(loss_c.item()) == ref_loss == 0
+        assert float(max_err.item()) == ref_err == 0.0
+        assert int(has_nf.item()) == ref_nf == 0
+
+        buf = x.clone()
+        torch.ops.volta_bf16.convert_groups_inplace(buf, ew)
+        shift = (-ew.cpu().to(torch.int32))[:, None]
+        ref_fp16 = torch.ldexp(x.cpu().double(), shift).float().to(torch.float16)
+        assert torch.equal(buf.cpu().view(torch.uint16), ref_fp16.view(torch.uint16))
+
+    # 2. G = 128 with group_elems > 65536 (multi-CTA boundary num_groups <= 128)
+    x128 = torch.randn((128, 65544), device="cuda", dtype=torch.bfloat16)
+    x128[127, 65540] = 1e20
+    x128[127, 65541] = 2.0
+    ew128, loss128, err128, nf128 = torch.ops.volta_bf16.audit_groups_ro(x128, 128, 15)
+    ref_ew128, ref_loss128, ref_err128, ref_nf128 = _ref_audit_groups(x128, 128, 15)
+    assert torch.equal(ew128.cpu(), ref_ew128)
+    assert int(loss128.item()) == ref_loss128
+    assert float(err128.item()) == ref_err128
+    assert int(nf128.item()) == ref_nf128 == 0
+
+    buf128 = x128.clone()
+    torch.ops.volta_bf16.convert_groups_inplace(buf128, ew128)
+    shift128 = (-ew128.cpu().to(torch.int32))[:, None]
+    ref_fp16_128 = torch.ldexp(x128.cpu().double(), shift128).float().to(torch.float16)
+    assert torch.equal(buf128.cpu().view(torch.uint16), ref_fp16_128.view(torch.uint16))

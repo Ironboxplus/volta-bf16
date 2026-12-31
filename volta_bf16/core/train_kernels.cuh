@@ -148,5 +148,23 @@ cudaError_t test_swar_unpack_tables(
     float* e8m0_out,
     cudaStream_t stream);
 
+// Exercises format.cuh BF16 helpers (bf16_ldexp_3step, bf16_u4_max_abs,
+// bf16_u4_scan_max_and_nf, bf16_combine_max_nf, bf16_packed_to_row_exp,
+// bf16_prepare_cold_scale, bf16_u4_scale_single_mul) on GPU with runtime inputs.
+cudaError_t test_format_bf16_helpers(
+    const float* ldexp_in_f32,
+    const int32_t* ldexp_exp_i32,
+    float* ldexp_out_f32,
+    int64_t n_ldexp,
+    const __nv_bfloat16* vec_in_bf16,
+    const int32_t* target_exps,
+    __half* out_fp16,
+    int16_t* out_exp_i16,
+    float* out_inv_s_f32,
+    uint32_t* out_max_abs_u32,
+    uint32_t* out_packed_u32,
+    int64_t n_vec,
+    cudaStream_t stream);
+
 }  // namespace core
 }  // namespace volta_bf16
