@@ -12,8 +12,106 @@ namespace core {
 namespace {
 
 // ============================================================================
+// Shared vector quantization helpers (fast single-mul + exact 3-step ldexp)
+// ============================================================================
+
+__device__ __forceinline__ float bf16_u4_fmax_finite(float amax, const uint4& v) {
+  amax = fmax_finite_bf16x2(amax, v.x);
+  amax = fmax_finite_bf16x2(amax, v.y);
+  amax = fmax_finite_bf16x2(amax, v.z);
+  amax = fmax_finite_bf16x2(amax, v.w);
+  return amax;
+}
+
+__device__ __forceinline__ uint4 bf16_u4_shift_to_half8(
+    const uint4& raw, int shift, bool fast_shift, float s_fast) {
+  if (fast_shift) {
+    return bf16_u4_scale_single_mul(raw, s_fast);
+  }
+  auto cvt2 = [&](uint32_t w) -> uint32_t {
+    const float f0 = __uint_as_float((w & 0xFFFFu) << 16);
+    const float f1 = __uint_as_float(w & 0xFFFF0000u);
+    const __half2 h = __floats2half2_rn(
+        bf16_ldexp_3step(f0, shift),
+        bf16_ldexp_3step(f1, shift));
+    uint32_t out;
+    std::memcpy(&out, &h, sizeof(out));
+    return out;
+  };
+  return make_uint4(cvt2(raw.x), cvt2(raw.y), cvt2(raw.z), cvt2(raw.w));
+}
+
+// ============================================================================
 // 1. quantize_rows (2D and 3D): BF16 -> (FP16 contiguous, int16 e_inv)
 // ============================================================================
+
+// Register-cached 1-pass activation quantization for K <= 4096 (aligned, sx1 == 1).
+template <int THREADS, int CACHE_VECS>
+__global__ void __launch_bounds__(THREADS) quantize_rows_1pass_kernel(
+    const uint4* __restrict__ x,
+    uint4* __restrict__ y,
+    int16_t* __restrict__ e_inv_out,
+    int64_t R,
+    int32_t K8,
+    int64_t sx08,
+    int64_t sy08,
+    int target_exp) {
+  static_assert(THREADS >= 32 && (THREADS % 32) == 0 && THREADS <= 1024);
+  constexpr int NWARPS = THREADS / 32;
+  static_assert((NWARPS & (NWARPS - 1)) == 0);
+
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= R) return;
+  const uint4* xr = x + row * sx08;
+  uint4* yr = y + row * sy08;
+  const int tid = static_cast<int>(threadIdx.x);
+
+  uint4 r[CACHE_VECS];
+  float amax = 0.0f;
+#pragma unroll
+  for (int c = 0; c < CACHE_VECS; ++c) {
+    const int idx = tid + c * THREADS;
+    if (idx < K8) {
+      r[c] = __ldg(xr + idx);
+      amax = bf16_u4_fmax_finite(amax, r[c]);
+    }
+  }
+
+  amax = warp_max_f32(amax);
+  if constexpr (THREADS > 32) {
+    __shared__ float smem[NWARPS];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) smem[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+      float v = (lane < NWARPS) ? smem[lane] : 0.0f;
+#pragma unroll
+      for (int off = NWARPS >> 1; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+      }
+      if (lane == 0) smem[0] = v;
+    }
+    __syncthreads();
+    amax = smem[0];
+  }
+
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (tid == 0) {
+    e_inv_out[row] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+  const bool fast_s = (static_cast<uint32_t>(shift) + 126u) <= 253u;
+  const float s_fast = fast_s ? bf16_pow2_f32(shift) : 1.0f;
+
+#pragma unroll
+  for (int c = 0; c < CACHE_VECS; ++c) {
+    const int idx = tid + c * THREADS;
+    if (idx < K8) {
+      yr[idx] = bf16_u4_shift_to_half8(r[c], shift, fast_s, s_fast);
+    }
+  }
+}
 
 __global__ void __launch_bounds__(256) quantize_rows_vec_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -32,11 +130,7 @@ __global__ void __launch_bounds__(256) quantize_rows_vec_kernel(
 
   float amax = 0.f;
   for (int64_t i = threadIdx.x; i < K8; i += blockDim.x) {
-    const uint4 v = __ldg(xr + i);
-    amax = fmax_finite_bf16x2(amax, v.x);
-    amax = fmax_finite_bf16x2(amax, v.y);
-    amax = fmax_finite_bf16x2(amax, v.z);
-    amax = fmax_finite_bf16x2(amax, v.w);
+    amax = bf16_u4_fmax_finite(amax, __ldg(xr + i));
   }
 
   __shared__ float smem[32];
@@ -47,15 +141,11 @@ __global__ void __launch_bounds__(256) quantize_rows_vec_kernel(
     e_inv_out[row] = static_cast<int16_t>(e_inv);
   }
   const int shift = -e_inv;
+  const bool fast_s = (static_cast<uint32_t>(shift) + 126u) <= 253u;
+  const float s_fast = fast_s ? bf16_pow2_f32(shift) : 1.0f;
 
   for (int64_t i = threadIdx.x; i < K8; i += blockDim.x) {
-    const uint4 v = __ldg(xr + i);
-    uint4 out_v;
-    out_v.x = bf16x2_ldexp_to_half2_bits(v.x, shift);
-    out_v.y = bf16x2_ldexp_to_half2_bits(v.y, shift);
-    out_v.z = bf16x2_ldexp_to_half2_bits(v.z, shift);
-    out_v.w = bf16x2_ldexp_to_half2_bits(v.w, shift);
-    yr[i] = out_v;
+    yr[i] = bf16_u4_shift_to_half8(__ldg(xr + i), shift, fast_s, s_fast);
   }
 }
 
@@ -90,7 +180,7 @@ __global__ void __launch_bounds__(256) quantize_rows_general_kernel(
   const int shift = -e_inv;
 
   for (int64_t k = threadIdx.x; k < K; k += blockDim.x) {
-    yr[k] = bf16_ldexp_to_half(xr[k * sx1], shift);
+    yr[k] = __float2half_rn(fast_ldexp_bf16(__bfloat162float(xr[k * sx1]), shift));
   }
 }
 
@@ -300,34 +390,67 @@ __global__ void __launch_bounds__(128) row_exp_only_vec_kernel(
 }
 
 // ============================================================================
-// 4. quantize_rows_inplace (1-pass 256t K<=4096, 1-pass 1024t 4096<K<=24576,
-//    2-pass K>24576/unaligned). 1 CTA per row, CUDA-Graph safe via active_rows_ptr.
+// 4. quantize_rows_inplace (subwarp/warp K<=1024, 1-pass 256t 1024<K<=4096,
+//    1-pass 1024t 4096<K<=24576, 2-pass K>24576/unaligned). CUDA-Graph safe via active_rows_ptr.
 // ============================================================================
 
-__device__ __forceinline__ float bf16_u4_fmax_finite(float amax, const uint4& v) {
-  amax = fmax_finite_bf16x2(amax, v.x);
-  amax = fmax_finite_bf16x2(amax, v.y);
-  amax = fmax_finite_bf16x2(amax, v.z);
-  amax = fmax_finite_bf16x2(amax, v.w);
-  return amax;
-}
-
-__device__ __forceinline__ uint4 bf16_u4_shift_to_half8(
-    const uint4& raw, int shift, bool fast_shift, float s_fast) {
-  if (fast_shift) {
-    return bf16_u4_scale_single_mul(raw, s_fast);
+// Volta ITS-safe subwarp/warp in-place BF16 -> FP16 quantization for K <= 1024.
+// Packs 8-16 rows per 256-thread CTA (zero __syncthreads(), zero SMEM, exact half-warp mask).
+template <int SUBWARP, int VECS_PER_LANE>
+__global__ void __launch_bounds__(256) quantize_rows_inplace_subwarp_kernel(
+    uint4* __restrict__ buf,
+    int16_t* __restrict__ e_inv_out,
+    int64_t max_rows,
+    int32_t K8,
+    int64_t stride08,
+    const int32_t* __restrict__ active_rows_ptr,
+    int target_exp) {
+  static_assert(SUBWARP == 16 || SUBWARP == 32);
+  constexpr int ROWS_PER_CTA = 256 / SUBWARP;
+  const int sub_id = static_cast<int>(threadIdx.x) / SUBWARP;
+  const int slane = static_cast<int>(threadIdx.x) & (SUBWARP - 1);
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * ROWS_PER_CTA + sub_id;
+  if (row >= max_rows) return;
+  if (active_rows_ptr != nullptr &&
+      row >= static_cast<int64_t>(__ldg(active_rows_ptr))) {
+    return;
   }
-  auto cvt2 = [&](uint32_t w) -> uint32_t {
-    const float f0 = __uint_as_float((w & 0xFFFFu) << 16);
-    const float f1 = __uint_as_float(w & 0xFFFF0000u);
-    const __half2 h = __floats2half2_rn(
-        bf16_ldexp_3step(f0, shift),
-        bf16_ldexp_3step(f1, shift));
-    uint32_t out;
-    std::memcpy(&out, &h, sizeof(out));
-    return out;
-  };
-  return make_uint4(cvt2(raw.x), cvt2(raw.y), cvt2(raw.z), cvt2(raw.w));
+
+  uint4* row_ptr = buf + row * stride08;
+  uint4 r[VECS_PER_LANE];
+  float amax = 0.0f;
+#pragma unroll
+  for (int c = 0; c < VECS_PER_LANE; ++c) {
+    const int idx = slane + c * SUBWARP;
+    if (idx < K8) {
+      r[c] = row_ptr[idx];
+      amax = bf16_u4_fmax_finite(amax, r[c]);
+    }
+  }
+
+  const uint32_t mask = (SUBWARP == 16)
+                            ? ((sub_id & 1) ? 0xFFFF0000u : 0x0000FFFFu)
+                            : 0xFFFFFFFFu;
+#pragma unroll
+  for (int off = SUBWARP >> 1; off > 0; off >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(mask, amax, off, SUBWARP));
+  }
+
+  const int e_inv = compute_scale_exp(amax, target_exp);
+  if (slane == 0) {
+    e_inv_out[row] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+  const bool fast_s = (static_cast<uint32_t>(shift) + 126u) <= 253u;
+  const float s_fast = fast_s ? bf16_pow2_f32(shift) : 1.0f;
+
+#pragma unroll
+  for (int c = 0; c < VECS_PER_LANE; ++c) {
+    const int idx = slane + c * SUBWARP;
+    if (idx < K8) {
+      row_ptr[idx] = bf16_u4_shift_to_half8(r[c], shift, fast_s, s_fast);
+    }
+  }
 }
 
 template <int CACHE_VECS>
@@ -366,7 +489,7 @@ __global__ void __launch_bounds__(1024, 1) quantize_rows_inplace_wide_1pass_kern
     e_inv_out[row] = static_cast<int16_t>(e_inv);
   }
   const int shift = -e_inv;
-  const bool fast_s = static_cast<uint32_t>(shift + 126) <= 252u;
+  const bool fast_s = (static_cast<uint32_t>(shift) + 126u) <= 253u;
   const float s_fast = fast_s ? bf16_pow2_f32(shift) : 1.0f;
 
 #pragma unroll
@@ -402,19 +525,13 @@ __global__ void __launch_bounds__(256) quantize_rows_inplace_1pass_kernel(
 
   if (idx0 < K8) {
     r0 = row_ptr[idx0];
-    amax = fmax_finite_bf16x2(amax, r0.x);
-    amax = fmax_finite_bf16x2(amax, r0.y);
-    amax = fmax_finite_bf16x2(amax, r0.z);
-    amax = fmax_finite_bf16x2(amax, r0.w);
+    amax = bf16_u4_fmax_finite(amax, r0);
   }
   if constexpr (CACHE_VECS == 2) {
     const int64_t idx1 = idx0 + 256;
     if (idx1 < K8) {
       r1 = row_ptr[idx1];
-      amax = fmax_finite_bf16x2(amax, r1.x);
-      amax = fmax_finite_bf16x2(amax, r1.y);
-      amax = fmax_finite_bf16x2(amax, r1.z);
-      amax = fmax_finite_bf16x2(amax, r1.w);
+      amax = bf16_u4_fmax_finite(amax, r1);
     }
   }
 
@@ -425,24 +542,16 @@ __global__ void __launch_bounds__(256) quantize_rows_inplace_1pass_kernel(
     e_inv_out[row] = static_cast<int16_t>(e_inv);
   }
   const int shift = -e_inv;
+  const bool fast_s = (static_cast<uint32_t>(shift) + 126u) <= 253u;
+  const float s_fast = fast_s ? bf16_pow2_f32(shift) : 1.0f;
 
   if (idx0 < K8) {
-    uint4 out0;
-    out0.x = bf16x2_ldexp_to_half2_bits(r0.x, shift);
-    out0.y = bf16x2_ldexp_to_half2_bits(r0.y, shift);
-    out0.z = bf16x2_ldexp_to_half2_bits(r0.z, shift);
-    out0.w = bf16x2_ldexp_to_half2_bits(r0.w, shift);
-    row_ptr[idx0] = out0;
+    row_ptr[idx0] = bf16_u4_shift_to_half8(r0, shift, fast_s, s_fast);
   }
   if constexpr (CACHE_VECS == 2) {
     const int64_t idx1 = idx0 + 256;
     if (idx1 < K8) {
-      uint4 out1;
-      out1.x = bf16x2_ldexp_to_half2_bits(r1.x, shift);
-      out1.y = bf16x2_ldexp_to_half2_bits(r1.y, shift);
-      out1.z = bf16x2_ldexp_to_half2_bits(r1.z, shift);
-      out1.w = bf16x2_ldexp_to_half2_bits(r1.w, shift);
-      row_ptr[idx1] = out1;
+      row_ptr[idx1] = bf16_u4_shift_to_half8(r1, shift, fast_s, s_fast);
     }
   }
 }
@@ -465,11 +574,7 @@ __global__ void __launch_bounds__(256) quantize_rows_inplace_2pass_vec_kernel(
   uint4* row_ptr = buf + row * stride08;
   float amax = 0.0f;
   for (int64_t i = threadIdx.x; i < K8; i += blockDim.x) {
-    const uint4 v = row_ptr[i];
-    amax = fmax_finite_bf16x2(amax, v.x);
-    amax = fmax_finite_bf16x2(amax, v.y);
-    amax = fmax_finite_bf16x2(amax, v.z);
-    amax = fmax_finite_bf16x2(amax, v.w);
+    amax = bf16_u4_fmax_finite(amax, row_ptr[i]);
   }
 
   __shared__ float smem[32];
@@ -479,15 +584,11 @@ __global__ void __launch_bounds__(256) quantize_rows_inplace_2pass_vec_kernel(
     e_inv_out[row] = static_cast<int16_t>(e_inv);
   }
   const int shift = -e_inv;
+  const bool fast_s = (static_cast<uint32_t>(shift) + 126u) <= 253u;
+  const float s_fast = fast_s ? bf16_pow2_f32(shift) : 1.0f;
 
   for (int64_t i = threadIdx.x; i < K8; i += blockDim.x) {
-    const uint4 v = row_ptr[i];
-    uint4 out_v;
-    out_v.x = bf16x2_ldexp_to_half2_bits(v.x, shift);
-    out_v.y = bf16x2_ldexp_to_half2_bits(v.y, shift);
-    out_v.z = bf16x2_ldexp_to_half2_bits(v.z, shift);
-    out_v.w = bf16x2_ldexp_to_half2_bits(v.w, shift);
-    row_ptr[i] = out_v;
+    row_ptr[i] = bf16_u4_shift_to_half8(row_ptr[i], shift, fast_s, s_fast);
   }
 }
 
@@ -523,7 +624,7 @@ __global__ void __launch_bounds__(256) quantize_rows_inplace_2pass_general_kerne
 
   for (int64_t k = threadIdx.x; k < K; k += blockDim.x) {
     const float f = bf16_to_f32_fast(row_ptr[k]);
-    const __half h = __float2half_rn(ldexpf(f, shift));
+    const __half h = __float2half_rn(fast_ldexp_bf16(f, shift));
     uint16_t out_bits;
     std::memcpy(&out_bits, &h, sizeof(out_bits));
     row_ptr[k] = out_bits;
@@ -1151,7 +1252,7 @@ __global__ void __launch_bounds__(1024, 1) fused_act_mul_pack_wide_1pass_kernel(
     e_inv_out[row] = static_cast<int16_t>(e_inv);
   }
   const int shift = -e_inv;
-  const bool fast_s = static_cast<uint32_t>(shift + 126) <= 252u;
+  const bool fast_s = (static_cast<uint32_t>(shift) + 126u) <= 253u;
   const float s_fast = fast_s ? bf16_pow2_f32(shift) : 1.0f;
 
 #pragma unroll
@@ -1302,11 +1403,24 @@ cudaError_t quantize_rows(
   if (K <= 0) {
     return cudaMemsetAsync(e_inv_out, 0, static_cast<size_t>(R) * sizeof(int16_t), stream);
   }
-  const bool vec_ok = (sx1 == 1) && ((K & 7) == 0) && ((sx0 & 7) == 0) && ((sy0 & 7) == 0) &&
-                      is_aligned16(x) && is_aligned16(y);
+  const bool vec_ok = (sx1 == 1) && ((K & 7) == 0) && is_aligned16(x) && is_aligned16(y) &&
+                      (R <= 1 || (((sx0 & 7) == 0) && ((sy0 & 7) == 0)));
   if (vec_ok) {
-    quantize_rows_vec_kernel<<<static_cast<unsigned>(R), 256, 0, stream>>>(
-        x, y, e_inv_out, R, K, sx0, sy0, target_exp);
+    const int64_t K8 = K >> 3;
+    const int64_t sx08 = (R <= 1) ? 0 : (sx0 >> 3);
+    const int64_t sy08 = (R <= 1) ? 0 : (sy0 >> 3);
+    if (K8 <= 256) {
+      quantize_rows_1pass_kernel<64, 4><<<static_cast<unsigned>(R), 64, 0, stream>>>(
+          reinterpret_cast<const uint4*>(x), reinterpret_cast<uint4*>(y), e_inv_out,
+          R, static_cast<int32_t>(K8), sx08, sy08, target_exp);
+    } else if (K8 <= 512) {
+      quantize_rows_1pass_kernel<128, 4><<<static_cast<unsigned>(R), 128, 0, stream>>>(
+          reinterpret_cast<const uint4*>(x), reinterpret_cast<uint4*>(y), e_inv_out,
+          R, static_cast<int32_t>(K8), sx08, sy08, target_exp);
+    } else {
+      quantize_rows_vec_kernel<<<static_cast<unsigned>(R), 256, 0, stream>>>(
+          x, y, e_inv_out, R, K, sx0, sy0, target_exp);
+    }
   } else {
     quantize_rows_general_kernel<<<static_cast<unsigned>(R), 256, 0, stream>>>(
         x, y, e_inv_out, R, K, sx0, sx1, sy0, target_exp);
@@ -1409,25 +1523,46 @@ cudaError_t quantize_rows_inplace(
   if (vec_ok) {
     const int64_t K8 = K >> 3;
     const int64_t stride08 = (max_rows <= 1) ? 0 : (stride0 >> 3);
-    if (K8 <= 256) {
+    uint4* buf_u4 = reinterpret_cast<uint4*>(buf);
+    if (K8 <= 16) {
+      const unsigned sub_grid = static_cast<unsigned>((max_rows + 15) / 16);
+      quantize_rows_inplace_subwarp_kernel<16, 1><<<sub_grid, 256, 0, stream>>>(
+          buf_u4, e_inv_out, max_rows, static_cast<int32_t>(K8), stride08,
+          active_rows_ptr, target_exp);
+    } else if (K8 <= 32) {
+      const unsigned sub_grid = static_cast<unsigned>((max_rows + 7) / 8);
+      quantize_rows_inplace_subwarp_kernel<32, 1><<<sub_grid, 256, 0, stream>>>(
+          buf_u4, e_inv_out, max_rows, static_cast<int32_t>(K8), stride08,
+          active_rows_ptr, target_exp);
+    } else if (K8 <= 64) {
+      const unsigned sub_grid = static_cast<unsigned>((max_rows + 7) / 8);
+      quantize_rows_inplace_subwarp_kernel<32, 2><<<sub_grid, 256, 0, stream>>>(
+          buf_u4, e_inv_out, max_rows, static_cast<int32_t>(K8), stride08,
+          active_rows_ptr, target_exp);
+    } else if (K8 <= 128) {
+      const unsigned sub_grid = static_cast<unsigned>((max_rows + 7) / 8);
+      quantize_rows_inplace_subwarp_kernel<32, 4><<<sub_grid, 256, 0, stream>>>(
+          buf_u4, e_inv_out, max_rows, static_cast<int32_t>(K8), stride08,
+          active_rows_ptr, target_exp);
+    } else if (K8 <= 256) {
       quantize_rows_inplace_1pass_kernel<1><<<grid, 256, 0, stream>>>(
-          reinterpret_cast<uint4*>(buf), e_inv_out, max_rows, K8, stride08,
+          buf_u4, e_inv_out, max_rows, K8, stride08,
           active_rows_ptr, target_exp);
     } else if (K8 <= 512) {
       quantize_rows_inplace_1pass_kernel<2><<<grid, 256, 0, stream>>>(
-          reinterpret_cast<uint4*>(buf), e_inv_out, max_rows, K8, stride08,
+          buf_u4, e_inv_out, max_rows, K8, stride08,
           active_rows_ptr, target_exp);
     } else if (K8 <= 2048) {
       quantize_rows_inplace_wide_1pass_kernel<2><<<grid, 1024, 0, stream>>>(
-          reinterpret_cast<uint4*>(buf), e_inv_out, max_rows, K8, stride08,
+          buf_u4, e_inv_out, max_rows, K8, stride08,
           active_rows_ptr, target_exp);
     } else if (K8 <= 3072) {
       quantize_rows_inplace_wide_1pass_kernel<3><<<grid, 1024, 0, stream>>>(
-          reinterpret_cast<uint4*>(buf), e_inv_out, max_rows, K8, stride08,
+          buf_u4, e_inv_out, max_rows, K8, stride08,
           active_rows_ptr, target_exp);
     } else {
       quantize_rows_inplace_2pass_vec_kernel<<<grid, 256, 0, stream>>>(
-          reinterpret_cast<uint4*>(buf), e_inv_out, max_rows, K8, stride08,
+          buf_u4, e_inv_out, max_rows, K8, stride08,
           active_rows_ptr, target_exp);
     }
   } else {

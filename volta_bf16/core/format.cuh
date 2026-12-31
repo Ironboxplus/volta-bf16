@@ -199,6 +199,29 @@ __device__ __forceinline__ float bf16_ldexp_3step(float x, int exp) {
   return ((x * bf16_pow2_f32(e1)) * bf16_pow2_f32(e2)) * bf16_pow2_f32(e3);
 }
 
+// Fast power-of-2 scaling: single FP32 multiply for normal e in [-126, 127],
+// falling back to branchless 3-step bf16_ldexp_3step outside [-126, 127].
+// Bit-exact vs ldexpf across normal, subnormal, and extreme exponents.
+__device__ __forceinline__ float fast_ldexp_bf16(float v, int e) {
+  if ((static_cast<uint32_t>(e) + 126u) <= 253u) {
+    return v * bf16_pow2_f32(e);
+  }
+  return bf16_ldexp_3step(v, e);
+}
+
+// Branchless IEEE-754 RNE FP32x2 -> packed BF16x2 (low 16 bits = a, high 16 bits = b).
+// Preserves +-0.0, all normals/subnormals, ties-to-even, max finite overflow to +-Inf,
+// and canonicalizes all NaNs to quiet 0x7FC0.
+__device__ __forceinline__ uint32_t f32x2_to_bf16x2_rn(float a, float b) {
+  const uint32_t ua = __float_as_uint(a);
+  const uint32_t ub = __float_as_uint(b);
+  const uint32_t ra = ua + 0x7FFFu + ((ua >> 16) & 1u);
+  const uint32_t rb = ub + 0x7FFFu + ((ub >> 16) & 1u);
+  const uint32_t ha = (a == a) ? ra : 0x7FC00000u;
+  const uint32_t hb = (b == b) ? rb : 0x7FC00000u;
+  return __byte_perm(ha, hb, 0x7632u);
+}
+
 // Branchless 8xBF16 magnitude max in a uint4 (bits [14:0] = max |bf16| bits).
 __device__ __forceinline__ uint32_t bf16_u4_max_abs(const uint4& v) {
   uint32_t m = max(v.x & 0x7FFFu, (v.x >> 16) & 0x7FFFu);

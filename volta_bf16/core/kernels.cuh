@@ -18,6 +18,8 @@ namespace core {
 // Inference Activation Row Quantization (act_pack.cu)
 // ---------------------------------------------------------------------------
 
+// Out-of-place 2D BF16 -> (FP16, int16 e_inv) row quantization.
+// 1-pass register-cached for K <= 4096 (aligned, sx1 == 1); 2-pass fallback for K > 4096 / unaligned / strided.
 cudaError_t quantize_rows(
     const __nv_bfloat16* x,
     __half* y,
@@ -66,8 +68,8 @@ cudaError_t row_exp_only(
     cudaStream_t stream);
 
 // In-place 2B->2B activation row quantization (CUDA-Graph safe).
-// 1-pass register-cached for K <= 4096 (256t) and 4096 < K <= 24576 (1024t),
-// 2-pass fallback for K > 24576 or unaligned inputs/strides.
+// Subwarp/warp 1-pass for K <= 1024, 1-pass register-cached for 1024 < K <= 4096 (256t)
+// and 4096 < K <= 24576 (1024t), 2-pass fallback for K > 24576 or unaligned inputs/strides.
 // Returns cudaErrorInvalidValue if max_rows > 1 && stride0 < K (overlapping rows).
 // When active_rows_ptr != nullptr, rows with row >= *active_rows_ptr exit early,
 // leaving both buf[row, :] and e_inv_out[row] unwritten.

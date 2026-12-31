@@ -63,6 +63,8 @@ def test_core_headers_have_zero_pytorch_includes():
         "kBf16ZeroRowExp",
         "bf16_pow2_f32",
         "bf16_ldexp_3step",
+        "fast_ldexp_bf16",
+        "f32x2_to_bf16x2_rn",
         "bf16_u4_max_abs",
         "bf16_u4_scan_max_and_nf",
         "bf16_combine_max_nf",
@@ -1059,19 +1061,31 @@ def test_epilogue_ldexp_f32_exact_biases_and_extreme_range():
         torch.ops.volta_bf16.epilogue_ldexp_f32(c_small, ea_small, eb_small, None, 1.0, 5)
 
 
+def _ref_f32_bits_to_bf16_u16(u32: int) -> int:
+    """Exact IEEE-754 RNE FP32 uint32 -> BF16 uint16 (canonical qNaN 0x7FC0 for all NaNs)."""
+    exp = (u32 >> 23) & 0xFF
+    mant = u32 & 0x7FFFFF
+    if exp == 0xFF and mant != 0:
+        return 0x7FC0
+    rounded = (u32 + 0x7FFF + ((u32 >> 16) & 1)) & 0xFFFFFFFF
+    return (rounded >> 16) & 0xFFFF
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_format_bf16_helpers_gpu_self_test():
     mod = volta_bf16._ext.ext()
     bf16_max = float(torch.finfo(torch.bfloat16).max)
     bf16_sub_min = 2.0**-133
 
-    # 1. bf16_ldexp_3step across normal, subnormal, extreme shifts, +-0.0, +-Inf, NaN
+    # 1. bf16_ldexp_3step & fast_ldexp_bf16 across e in [-300, 300] + extreme/special cases
     ldexp_cases = [
         (1.5, 0),
         (1.5, 126),
         (1.5, -126),
         (1.5, 127),
         (1.5, -127),
+        (1.5, 128),
+        (1.5, -128),
         (bf16_sub_min, 147),
         (bf16_sub_min, 192),
         (bf16_sub_min, 253),
@@ -1085,7 +1099,11 @@ def test_format_bf16_helpers_gpu_self_test():
         (float("inf"), -200),
         (float("-inf"), 200),
         (float("nan"), 15),
+        (float("nan"), 200),
     ]
+    for e in range(-300, 301):
+        ldexp_cases.append((1.375, e))
+        ldexp_cases.append((-bf16_sub_min, e))
     ldexp_in = torch.tensor([x for x, _ in ldexp_cases], device="cuda", dtype=torch.float32)
     ldexp_exp = torch.tensor([e for _, e in ldexp_cases], device="cuda", dtype=torch.int32)
 
@@ -1117,21 +1135,72 @@ def test_format_bf16_helpers_gpu_self_test():
         vec_in[row_idx].view(torch.uint16).copy_(torch.tensor(bits, device="cuda", dtype=torch.uint16))
     target_exps = torch.tensor([te for te, _ in vec_specs], device="cuda", dtype=torch.int32)
 
-    ldexp_out, out_fp16, out_exp, out_inv_s, out_max_abs, out_packed = mod.verify_format_bf16_helpers_cuda(
-        ldexp_in, ldexp_exp, vec_in, target_exps
+    # 3. f32x2_to_bf16x2_rn exact bit-level edge cases (NaNs, ties, max finite overflow, subnormals, +-0/+-Inf)
+    f32_pair_u32 = [
+        (0x7F800001, 0xFFFFFFFF),  # signaling NaN & all-ones negative qNaN -> 0x7FC0 / 0x7FC0
+        (0x7FC00000, 0xFF800001),  # canonical qNaN & negative sNaN
+        (0x7FFFFFFF, 0x3F800000),  # NaN paired with +1.0
+        (0xBF800000, 0xFFC00001),  # -1.0 paired with negative qNaN
+        (0x3F808000, 0x3F808001),  # tie-to-even (even LSB stays 0x3F80) vs > half (rounds up to 0x3F81)
+        (0x3F818000, 0x3F817FFF),  # tie-to-even (odd LSB rounds to 0x3F82) vs < half (stays 0x3F81)
+        (0xBF808000, 0xBF818000),  # negative ties-to-even
+        (0x7F7F7FFF, 0x7F7F8000),  # max finite BF16 vs overflow to +Inf on tie
+        (0x7F7FFFFF, 0xFF7F7FFF),  # FP32 max finite -> +Inf vs -max finite BF16
+        (0xFF7F8000, 0xFF7FFFFF),  # negative max finite overflow to -Inf
+        (0x00000000, 0x80000000),  # +0.0 and -0.0
+        (0x00000001, 0x80000001),  # +/- FP32 min subnormal -> +0.0 / -0.0
+        (0x00008000, 0x00008001),  # subnormal tie to 0 vs round up to BF16 min subnormal (0x0001)
+        (0x00018000, 0x003F8000),  # subnormal odd tie -> 0x0002 & 0x0040
+        (0x00400000, 0x00408000),  # exact subnormal & even tie
+        (0x007F7FFF, 0x007F8000),  # subnormal->normal boundary (0x007F vs carry to 0x0080)
+        (0x7F800000, 0xFF800000),  # +Inf and -Inf
+    ]
+    torch.manual_seed(105)
+    rand_f32 = torch.randn((128, 2), dtype=torch.float32) * 1e4
+    rand_u32 = rand_f32.view(torch.int32).tolist()
+    for a_i, b_i in rand_u32:
+        f32_pair_u32.append((a_i & 0xFFFFFFFF, b_i & 0xFFFFFFFF))
+    pair_i32 = torch.tensor(
+        [[struct.unpack("<i", struct.pack("<I", a))[0], struct.unpack("<i", struct.pack("<I", b))[0]]
+         for a, b in f32_pair_u32],
+        device="cuda",
+        dtype=torch.int32,
     )
 
-    # Verify bf16_ldexp_3step
+    ldexp_out, fast_ldexp_out, out_fp16, out_exp, out_inv_s, out_max_abs, out_packed, out_bf16x2 = (
+        mod.verify_format_bf16_helpers_cuda(ldexp_in, ldexp_exp, vec_in, target_exps, pair_i32)
+    )
+
+    # Verify bf16_ldexp_3step & fast_ldexp_bf16 (both bit-exact vs FP64 ldexp and vs each other)
     ldexp_out_cpu = ldexp_out.cpu()
+    fast_ldexp_out_cpu = fast_ldexp_out.cpu()
     for i, (x, e) in enumerate(ldexp_cases):
         got = ldexp_out_cpu[i]
+        got_fast = fast_ldexp_out_cpu[i]
         ref = torch.ldexp(torch.tensor(x, dtype=torch.float64), torch.tensor(e, dtype=torch.int32)).float()
         if torch.isnan(ref):
             assert torch.isnan(got), f"ldexp case {i} expected NaN, got {got}"
+            assert torch.isnan(got_fast), f"fast_ldexp case {i} expected NaN, got {got_fast}"
         else:
-            assert got.view(torch.int32).item() == ref.view(torch.int32).item(), (
+            ref_bits = ref.view(torch.int32).item()
+            assert got.view(torch.int32).item() == ref_bits, (
                 f"ldexp case {i} ({x}, {e}): got {got.item()}, ref {ref.item()}"
             )
+            assert got_fast.view(torch.int32).item() == ref_bits, (
+                f"fast_ldexp case {i} ({x}, {e}): got {got_fast.item()}, ref {ref.item()}"
+            )
+
+    # Verify f32x2_to_bf16x2_rn exact bit-for-bit parity (including canonical 0x7FC0 NaNs)
+    got_bf16x2_cpu = out_bf16x2.cpu().tolist()
+    for i, (ua, ub) in enumerate(f32_pair_u32):
+        got_u32 = got_bf16x2_cpu[i] & 0xFFFFFFFF
+        ref_lo = _ref_f32_bits_to_bf16_u16(ua)
+        ref_hi = _ref_f32_bits_to_bf16_u16(ub)
+        ref_u32 = ref_lo | (ref_hi << 16)
+        assert got_u32 == ref_u32, (
+            f"f32x2_to_bf16x2_rn pair {i} (0x{ua:08X}, 0x{ub:08X}): "
+            f"got 0x{got_u32:08X}, expected 0x{ref_u32:08X}"
+        )
 
     # Verify bf16_u4_max_abs, bf16_u4_scan_max_and_nf, bf16_combine_max_nf, bf16_packed_to_row_exp,
     # bf16_prepare_cold_scale, and bf16_u4_scale_single_mul
@@ -1914,3 +1983,217 @@ def test_wide_1024t_epilogue_act_mul_pack_f32_all_widths_and_eb_modes():
     ref_gy, ref_ge = volta_bf16.epilogue_act_mul_pack_f32(fresh_c, fresh_ea, g_eb1, 0, 1, 15)
     assert torch.equal(ge, ref_ge)
     assert torch.equal(gy.view(torch.uint16), ref_gy.view(torch.uint16))
+
+
+def _ref_quantize_rows_bf16(x: torch.Tensor, target_exp: int = 15) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact CPU FP64 reference for quantize_rows."""
+    xf = x.detach().cpu().float()
+    finite = torch.isfinite(xf)
+    fin_abs = torch.where(finite, xf.abs(), torch.zeros_like(xf))
+    amax = fin_abs.amax(dim=-1)
+    has_nz = amax > 0
+    safe_amax = torch.where(has_nz, amax, torch.ones_like(amax))
+    _, frexp_e = torch.frexp(safe_amax)
+    e_inv = torch.where(
+        has_nz, frexp_e.to(torch.int32) - target_exp, torch.zeros_like(frexp_e, dtype=torch.int32)
+    )
+    y16 = torch.ldexp(xf.double(), (-e_inv)[:, None]).float().to(torch.float16)
+    return y16, e_inv.to(torch.int16)
+
+
+def _assert_fp16_bitwise_eq(got: torch.Tensor, ref: torch.Tensor, label: str) -> None:
+    got_cpu = got.detach().cpu()
+    ref_cpu = ref.detach().cpu()
+    assert torch.equal(torch.isnan(got_cpu), torch.isnan(ref_cpu)), f"{label}: NaN mask mismatch"
+    not_nan = ~torch.isnan(ref_cpu)
+    assert torch.equal(
+        got_cpu.view(torch.uint16)[not_nan], ref_cpu.view(torch.uint16)[not_nan]
+    ), f"{label}: FP16 bit mismatch"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_quantize_rows_1pass_fast_paths_and_edges():
+    volta_bf16._ext.ext()
+    torch.manual_seed(190)
+
+    # 1. All 1-pass (<64,4> K<=2048 and <128,4> 2048<K<=4096) + 2-pass (>4096) aligned widths
+    for K in (8, 64, 128, 768, 2048, 2056, 4096, 4104, 8192):
+        for R in (1, 19):
+            x = torch.randn((R, K), device="cuda", dtype=torch.bfloat16) * 2.5
+            if R >= 8:
+                x[0, :] = 0.0
+                x[0, 0].view(torch.uint16).fill_(0x8000)  # -0.0 preservation
+                x[1, :] = 1e35
+                x[2, :] = 2.0**-133  # shift = +147 (> 127, exercises bf16_ldexp_3step slow path)
+                x[3, :] = float(torch.finfo(torch.bfloat16).max)
+                x[4, 0] = float("nan")
+                x[4, K - 1] = -3.75
+                x[5, :] = float("nan")
+                x[6, :] = float("inf")
+                x[6, 0] = float("-inf")
+                x[7, 0] = float("inf")
+                x[7, 1] = 2.5
+
+            for target_exp in (15, 0):
+                y16, e_inv = torch.ops.volta_bf16.quantize_rows(x, target_exp)
+                y_ref, e_ref = _ref_quantize_rows_bf16(x, target_exp)
+                assert torch.equal(e_inv.cpu(), e_ref), f"K={K} R={R} te={target_exp}: e_inv mismatch"
+                _assert_fp16_bitwise_eq(y16, y_ref, f"quantize_rows K={K} R={R} te={target_exp}")
+
+    # 2. Padded aligned stride (sx0 > K), unaligned base ptr, unaligned stride, odd K, strided sx1 != 1
+    for K in (8, 64, 768, 2048, 4096):
+        full = torch.randn((12, K + 16), device="cuda", dtype=torch.bfloat16)
+        full[1, :] = 2.0**-133
+        full[2, 3] = float("nan")
+        # Aligned padded stride (hits 1-pass fast path with sx0 > K)
+        sub_aligned = full[:, :K]
+        assert sub_aligned.data_ptr() % 16 == 0 and sub_aligned.stride() == (K + 16, 1)
+        y_a, e_a = torch.ops.volta_bf16.quantize_rows(sub_aligned, 15)
+        y_a_ref, e_a_ref = _ref_quantize_rows_bf16(sub_aligned, 15)
+        assert torch.equal(e_a.cpu(), e_a_ref)
+        _assert_fp16_bitwise_eq(y_a, y_a_ref, f"aligned-padded K={K}")
+
+        # Unaligned base ptr (hits general fallback)
+        sub_unaligned = full[:, 1 : 1 + K]
+        assert sub_unaligned.data_ptr() % 16 != 0
+        y_u, e_u = torch.ops.volta_bf16.quantize_rows(sub_unaligned, 15)
+        y_u_ref, e_u_ref = _ref_quantize_rows_bf16(sub_unaligned, 15)
+        assert torch.equal(e_u.cpu(), e_u_ref)
+        _assert_fp16_bitwise_eq(y_u, y_u_ref, f"unaligned-ptr K={K}")
+
+    # Odd K & strided inner dim (sx1 != 1) & unaligned row stride (sx0 % 8 != 0)
+    odd_x = torch.randn((11, 131), device="cuda", dtype=torch.bfloat16)
+    odd_x[0, :] = 2.0**-133
+    odd_x[1, 5] = float("nan")
+    y_odd, e_odd = torch.ops.volta_bf16.quantize_rows(odd_x, 15)
+    y_odd_ref, e_odd_ref = _ref_quantize_rows_bf16(odd_x, 15)
+    assert torch.equal(e_odd.cpu(), e_odd_ref)
+    _assert_fp16_bitwise_eq(y_odd, y_odd_ref, "odd K=131")
+
+    trans_x = torch.randn((128, 17), device="cuda", dtype=torch.bfloat16).t()  # (17, 128), sx1=17
+    trans_x[0, :] = 2.0**-133
+    y_tr, e_tr = torch.ops.volta_bf16.quantize_rows(trans_x, 15)
+    y_tr_ref, e_tr_ref = _ref_quantize_rows_bf16(trans_x, 15)
+    assert torch.equal(e_tr.cpu(), e_tr_ref)
+    _assert_fp16_bitwise_eq(y_tr, y_tr_ref, "strided sx1!=1")
+
+    unalign_s0 = torch.randn((10, 70), device="cuda", dtype=torch.bfloat16)[:, :64]
+    y_us0, e_us0 = torch.ops.volta_bf16.quantize_rows(unalign_s0, 15)
+    y_us0_ref, e_us0_ref = _ref_quantize_rows_bf16(unalign_s0, 15)
+    assert torch.equal(e_us0.cpu(), e_us0_ref)
+    _assert_fp16_bitwise_eq(y_us0, y_us0_ref, "unaligned sx0=70")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_quantize_rows_inplace_subwarp_all_widths_active_rows_and_strides():
+    volta_bf16._ext.ext()
+    torch.manual_seed(191)
+
+    # 1. Exhaustive subwarp matrix: all 4 tiers (<16,1>, <32,1>, <32,2>, <32,4>) x Volta ITS boundary active_rows
+    max_rows = 160
+    subwarp_widths = (8, 16, 24, 64, 128, 136, 256, 512, 768, 1024)
+    active_counts = (0, 1, 7, 15, 31, 32, 33, 151)
+
+    for K in subwarp_widths:
+        base_x = torch.randn((max_rows, K), device="cuda", dtype=torch.bfloat16) * 3.0
+        base_x[0, :] = 0.0
+        base_x[0, 0].view(torch.uint16).fill_(0x8000)  # -0.0
+        base_x[1, :] = 2.0**-133  # cold shift = +147 (> 127)
+        base_x[2, :] = 1e35
+        base_x[3, 0] = float("nan")
+        base_x[3, K - 1] = -2.25
+        base_x[4, 0] = float("inf")
+        base_x[4, 1] = 1.5
+        nan_bits = (0x7FC1 + (torch.arange(K, device="cuda", dtype=torch.int32) % 30)).to(torch.uint16)
+
+        # Full active_rows=None check
+        y_full_ref, e_full_ref = torch.ops.volta_bf16.quantize_rows(base_x, 15)
+        buf_full = base_x.clone()
+        e_full_ip = torch.ops.volta_bf16.quantize_rows_inplace(buf_full, None, 15)
+        assert torch.equal(e_full_ip, e_full_ref), f"K={K} full: e_inv mismatch"
+        _assert_fp16_bitwise_eq(buf_full.view(torch.float16), y_full_ref, f"subwarp full K={K}")
+
+        # Dynamic active_rows_ptr with poisoned non-canonical NaN tail rows
+        for active in active_counts:
+            x = base_x.clone()
+            x[active:, :].view(torch.uint16).copy_(nan_bits.unsqueeze(0).expand(max_rows - active, K))
+            tail_orig = x[active:, :].view(torch.uint16).clone()
+
+            active_t = torch.tensor([active], device="cuda", dtype=torch.int32)
+            buf = x.clone()
+            e_ip = torch.ops.volta_bf16.quantize_rows_inplace(buf, active_t, 15)
+
+            if active > 0:
+                assert torch.equal(e_ip[:active], e_full_ref[:active]), (
+                    f"K={K}, active={active}: active e_inv mismatch"
+                )
+                _assert_fp16_bitwise_eq(
+                    buf[:active].view(torch.float16),
+                    y_full_ref[:active],
+                    f"subwarp K={K} active={active}",
+                )
+            assert torch.equal(buf[active:].view(torch.uint16), tail_orig), (
+                f"K={K}, active={active}: poisoned NaN tail clobbered!"
+            )
+
+    # 2. stride0 > K across all 4 subwarp tiers (both 16B-aligned padded subwarp & unaligned stride fallback)
+    for K in (8, 64, 128, 256, 512, 1024):
+        for pad in (8, 16, 6):
+            full = torch.randn((37, K + pad), device="cuda", dtype=torch.bfloat16)
+            full[0, :K] = 2.0**-133
+            full[1, 0] = float("nan")
+            full[1, K - 1] = 4.5
+            full[:, K:] = -61.5  # padding sentinel
+            sub = full[:, :K]
+            assert sub.stride() == (K + pad, 1)
+
+            active = 19
+            nan_bits = (0x7FC1 + (torch.arange(K, device="cuda", dtype=torch.int32) % 30)).to(torch.uint16)
+            sub[active:, :].view(torch.uint16).copy_(nan_bits.unsqueeze(0).expand(37 - active, K))
+            tail_orig = sub[active:, :].view(torch.uint16).clone()
+
+            y_ref, e_ref = torch.ops.volta_bf16.quantize_rows(sub[:active], 15)
+            active_t = torch.tensor([active], device="cuda", dtype=torch.int32)
+            e_ip = torch.ops.volta_bf16.quantize_rows_inplace(sub, active_t, 15)
+
+            assert torch.equal(e_ip[:active], e_ref), f"stride0 K={K} pad={pad}: e_inv mismatch"
+            _assert_fp16_bitwise_eq(
+                sub[:active].view(torch.float16), y_ref, f"stride0 K={K} pad={pad}"
+            )
+            assert torch.equal(sub[active:].view(torch.uint16), tail_orig), (
+                f"stride0 K={K} pad={pad}: inactive tail clobbered"
+            )
+            assert (full[:, K:] == -61.5).all(), f"stride0 K={K} pad={pad}: padding columns clobbered"
+
+    # 3. CUDA Graph capture & replay on subwarp <16,1> (K=64) and <32,4> (K=768)
+    for K in (64, 768):
+        g_buf = torch.randn((max_rows, K), device="cuda", dtype=torch.bfloat16)
+        g_active = torch.tensor([7], device="cuda", dtype=torch.int32)
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            for _ in range(2):
+                _ = torch.ops.volta_bf16.quantize_rows_inplace(g_buf, g_active, 15)
+        torch.cuda.current_stream().wait_stream(s)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_e = torch.ops.volta_bf16.quantize_rows_inplace(g_buf, g_active, 15)
+
+        for dyn_active in (0, 1, 15, 31, 32, 33, 151):
+            fresh = torch.randn((max_rows, K), device="cuda", dtype=torch.bfloat16)
+            fresh[dyn_active:, :] = float("nan")
+            tail_bits = fresh[dyn_active:, :].view(torch.uint16).clone()
+            g_buf.copy_(fresh)
+            g_active.fill_(dyn_active)
+            graph.replay()
+            torch.cuda.synchronize()
+            if dyn_active > 0:
+                y_r, e_r = torch.ops.volta_bf16.quantize_rows(fresh[:dyn_active], 15)
+                assert torch.equal(g_e[:dyn_active], e_r), f"graph K={K} active={dyn_active}: e_inv"
+                _assert_fp16_bitwise_eq(
+                    g_buf[:dyn_active].view(torch.float16), y_r, f"graph K={K} active={dyn_active}"
+                )
+            assert torch.equal(g_buf[dyn_active:].view(torch.uint16), tail_bits), (
+                f"graph K={K} active={dyn_active}: tail clobbered"
+            )

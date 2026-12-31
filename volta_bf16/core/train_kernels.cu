@@ -535,6 +535,7 @@ __global__ void __launch_bounds__(256) test_format_bf16_helpers_kernel(
     const float* __restrict__ ldexp_in_f32,
     const int32_t* __restrict__ ldexp_exp_i32,
     float* __restrict__ ldexp_out_f32,
+    float* __restrict__ fast_ldexp_out_f32,
     int64_t n_ldexp,
     const __nv_bfloat16* __restrict__ vec_in_bf16,
     const int32_t* __restrict__ target_exps,
@@ -543,12 +544,20 @@ __global__ void __launch_bounds__(256) test_format_bf16_helpers_kernel(
     float* __restrict__ out_inv_s_f32,
     uint32_t* __restrict__ out_max_abs_u32,
     uint32_t* __restrict__ out_packed_u32,
-    int64_t n_vec) {
+    int64_t n_vec,
+    const uint32_t* __restrict__ f32_pair_bits_in,
+    uint32_t* __restrict__ bf16x2_bits_out,
+    int64_t n_pairs) {
   const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
 
   for (int64_t i = tid; i < n_ldexp; i += stride) {
-    ldexp_out_f32[i] = bf16_ldexp_3step(ldexp_in_f32[i], ldexp_exp_i32[i]);
+    const float v = ldexp_in_f32[i];
+    const int e = ldexp_exp_i32[i];
+    ldexp_out_f32[i] = bf16_ldexp_3step(v, e);
+    if (fast_ldexp_out_f32 != nullptr) {
+      fast_ldexp_out_f32[i] = fast_ldexp_bf16(v, e);
+    }
   }
 
   const uint4* vec_src = reinterpret_cast<const uint4*>(vec_in_bf16);
@@ -566,6 +575,12 @@ __global__ void __launch_bounds__(256) test_format_bf16_helpers_kernel(
     const float inv_s = bf16_prepare_cold_scale(v, e);
     out_inv_s_f32[i] = inv_s;
     vec_dst[i] = bf16_u4_scale_single_mul(v, inv_s);
+  }
+
+  for (int64_t i = tid; i < n_pairs; i += stride) {
+    const float a = __uint_as_float(f32_pair_bits_in[2 * i]);
+    const float b = __uint_as_float(f32_pair_bits_in[2 * i + 1]);
+    bf16x2_bits_out[i] = f32x2_to_bf16x2_rn(a, b);
   }
 }
 
@@ -783,6 +798,7 @@ cudaError_t test_format_bf16_helpers(
     const float* ldexp_in_f32,
     const int32_t* ldexp_exp_i32,
     float* ldexp_out_f32,
+    float* fast_ldexp_out_f32,
     int64_t n_ldexp,
     const __nv_bfloat16* vec_in_bf16,
     const int32_t* target_exps,
@@ -792,18 +808,22 @@ cudaError_t test_format_bf16_helpers(
     uint32_t* out_max_abs_u32,
     uint32_t* out_packed_u32,
     int64_t n_vec,
+    const uint32_t* f32_pair_bits_in,
+    uint32_t* bf16x2_bits_out,
+    int64_t n_pairs,
     cudaStream_t stream) {
-  if (n_ldexp < 0 || n_vec < 0) return cudaErrorInvalidValue;
-  const int64_t n = std::max(n_ldexp, n_vec);
+  if (n_ldexp < 0 || n_vec < 0 || n_pairs < 0) return cudaErrorInvalidValue;
+  const int64_t n = std::max(std::max(n_ldexp, n_vec), n_pairs);
   if (n == 0) return cudaSuccess;
   if (n_vec > 0 && (!is_aligned16(vec_in_bf16) || !is_aligned16(out_fp16))) {
     return cudaErrorInvalidValue;
   }
   const int blocks = static_cast<int>(std::min<int64_t>((n + 255) / 256, 256));
   test_format_bf16_helpers_kernel<<<blocks, 256, 0, stream>>>(
-      ldexp_in_f32, ldexp_exp_i32, ldexp_out_f32, n_ldexp,
+      ldexp_in_f32, ldexp_exp_i32, ldexp_out_f32, fast_ldexp_out_f32, n_ldexp,
       vec_in_bf16, target_exps, out_fp16, out_exp_i16,
-      out_inv_s_f32, out_max_abs_u32, out_packed_u32, n_vec);
+      out_inv_s_f32, out_max_abs_u32, out_packed_u32, n_vec,
+      f32_pair_bits_in, bf16x2_bits_out, n_pairs);
   return cudaGetLastError();
 }
 

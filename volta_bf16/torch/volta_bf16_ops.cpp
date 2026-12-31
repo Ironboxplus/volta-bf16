@@ -2342,7 +2342,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       const at::Tensor& ldexp_in,
       const at::Tensor& ldexp_exp,
       const at::Tensor& vec_in,
-      const at::Tensor& target_exps) {
+      const at::Tensor& target_exps,
+      const std::optional<at::Tensor>& f32_pair_bits) {
     TORCH_CHECK(ldexp_in.is_cuda() && ldexp_in.scalar_type() == at::kFloat && ldexp_in.dim() == 1,
                 "verify_format_bf16_helpers_cuda: ldexp_in must be 1D CUDA float32");
     TORCH_CHECK(ldexp_exp.is_cuda() && ldexp_exp.device() == ldexp_in.device() &&
@@ -2364,16 +2365,31 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     const int64_t n_vec = vi.size(0);
     auto opts = li.options();
     auto ldexp_out = at::empty({n_ldexp}, opts.dtype(at::kFloat));
+    auto fast_ldexp_out = at::empty({n_ldexp}, opts.dtype(at::kFloat));
     auto out_fp16 = at::empty({n_vec, 8}, opts.dtype(at::kHalf));
     auto out_exp = at::empty({n_vec}, opts.dtype(at::kShort));
     auto out_inv_s = at::empty({n_vec}, opts.dtype(at::kFloat));
     auto out_max_abs = at::empty({n_vec}, opts.dtype(at::kInt));
     auto out_packed = at::empty({n_vec}, opts.dtype(at::kInt));
+    at::Tensor pair_c;
+    const uint32_t* pair_in_ptr = nullptr;
+    int64_t n_pairs = 0;
+    if (f32_pair_bits.has_value() && f32_pair_bits->defined()) {
+      TORCH_CHECK(f32_pair_bits->is_cuda() && f32_pair_bits->device() == ldexp_in.device() &&
+                      f32_pair_bits->scalar_type() == at::kInt && f32_pair_bits->dim() == 2 &&
+                      f32_pair_bits->size(1) == 2,
+                  "verify_format_bf16_helpers_cuda: f32_pair_bits must be [P, 2] CUDA int32");
+      pair_c = f32_pair_bits->contiguous();
+      pair_in_ptr = reinterpret_cast<const uint32_t*>(pair_c.data_ptr<int32_t>());
+      n_pairs = pair_c.size(0);
+    }
+    auto out_bf16x2 = at::empty({n_pairs}, opts.dtype(at::kInt));
     volta_bf16::check_cuda(
         volta_bf16::core::test_format_bf16_helpers(
             li.data_ptr<float>(),
             le.data_ptr<int32_t>(),
             ldexp_out.data_ptr<float>(),
+            fast_ldexp_out.data_ptr<float>(),
             n_ldexp,
             reinterpret_cast<const __nv_bfloat16*>(vi.data_ptr()),
             te.data_ptr<int32_t>(),
@@ -2383,10 +2399,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             reinterpret_cast<uint32_t*>(out_max_abs.data_ptr<int32_t>()),
             reinterpret_cast<uint32_t*>(out_packed.data_ptr<int32_t>()),
             n_vec,
+            pair_in_ptr,
+            reinterpret_cast<uint32_t*>(out_bf16x2.data_ptr<int32_t>()),
+            n_pairs,
             c10::cuda::getCurrentCUDAStream().stream()),
         "verify_format_bf16_helpers_cuda");
-    return std::make_tuple(ldexp_out, out_fp16, out_exp, out_inv_s, out_max_abs, out_packed);
-  });
+    return std::make_tuple(
+        ldexp_out, fast_ldexp_out, out_fp16, out_exp, out_inv_s, out_max_abs, out_packed, out_bf16x2);
+  }, py::arg("ldexp_in"), py::arg("ldexp_exp"), py::arg("vec_in"), py::arg("target_exps"),
+     py::arg("f32_pair_bits") = std::nullopt);
   m.def("epilogue_ldexp_f32_out", [](
       const at::Tensor& c_fp32,
       const at::Tensor& ea,
