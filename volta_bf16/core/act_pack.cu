@@ -9,6 +9,7 @@
 
 namespace volta_bf16 {
 namespace core {
+inline namespace v0_4 {
 namespace {
 
 // ============================================================================
@@ -1655,5 +1656,6 @@ cudaError_t fused_act_mul_pack(
       gate_up, y16_out, e_inv_out, M, D, sx0, sy0, target_exp, stream);
 }
 
+}  // namespace v0_4
 }  // namespace core
 }  // namespace volta_bf16

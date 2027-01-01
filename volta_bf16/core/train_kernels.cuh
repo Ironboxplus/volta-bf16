@@ -11,6 +11,7 @@
 
 namespace volta_bf16 {
 namespace core {
+inline namespace v0_4 {
 
 // Caller provides col_max_ws of at least K int32_t elements (initialized internally).
 cudaError_t quantize_cols(
@@ -171,5 +172,6 @@ cudaError_t test_format_bf16_helpers(
     int64_t n_pairs,
     cudaStream_t stream);
 
+}  // namespace v0_4
 }  // namespace core
 }  // namespace volta_bf16

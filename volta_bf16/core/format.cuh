@@ -10,9 +10,9 @@
 //     adapted from JohnnyHBomb/carbons-kernels@f4f3276 (MIT License):
 //     Copyright (c) 2026 John Ho & Carbon's Kernels Contributors.
 
-#if defined(__CUDA_ARCH__) && defined(__FAST_MATH__)
-#error "volta_bf16/core/format.cuh must NOT be compiled with --use_fast_math / --ftz=true (flushes BF16 subnormals)"
-#endif
+// NOTE: Do NOT compile with --use_fast_math or --ftz=true (flushes BF16 subnormals).
+// nvcc does not define __FAST_MATH__ during device compilation; strict no-FTZ enforcement
+// is performed at the SASS binary level by tools/sass_audit.py.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -24,6 +24,7 @@
 
 namespace volta_bf16 {
 namespace core {
+inline namespace v0_4 {
 
 // Scaled amax lands in [2^(kDefaultTargetExp - 1), 2^kDefaultTargetExp) = [16384, 32768),
 // leaving 1 bit of headroom below FP16 max (65504) while maximizing subnormal-free dynamic range.
@@ -220,6 +221,17 @@ __device__ __forceinline__ uint32_t f32x2_to_bf16x2_rn(float a, float b) {
   const uint32_t ha = (a == a) ? ra : 0x7FC00000u;
   const uint32_t hb = (b == b) ? rb : 0x7FC00000u;
   return __byte_perm(ha, hb, 0x7632u);
+}
+
+// Branchless IEEE-754 RNE FP32 -> __nv_bfloat16 with canonical quiet NaN 0x7FC0.
+// Bit-exact match with f32x2_to_bf16x2_rn for every FP32 input (including all NaNs and +-0.0).
+__device__ __forceinline__ __nv_bfloat16 f32_to_bf16_rn(float a) {
+  const uint32_t ua = __float_as_uint(a);
+  const uint32_t ra = ua + 0x7FFFu + ((ua >> 16) & 1u);
+  const uint16_t bits = static_cast<uint16_t>(((a == a) ? ra : 0x7FC00000u) >> 16);
+  __nv_bfloat16 out;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
 }
 
 // Branchless 8xBF16 magnitude max in a uint4 (bits [14:0] = max |bf16| bits).
@@ -549,5 +561,6 @@ __device__ __forceinline__ float apply_act_f32(float x) {
 
 #endif  // defined(__CUDACC__)
 
+}  // namespace v0_4
 }  // namespace core
 }  // namespace volta_bf16

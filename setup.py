@@ -79,7 +79,15 @@ def get_extensions():
             "-gencode=arch=compute_75,code=compute_75",
         ]
 
-    nvcc_flags = ["-O3", cxx_std, "--expt-relaxed-constexpr", "-Xptxas", "-v"] + gencode
+    nvcc_flags = [
+        "-O3",
+        cxx_std,
+        "--expt-relaxed-constexpr",
+        "-Xcompiler",
+        "-fvisibility=hidden",
+        "-Xptxas",
+        "-v",
+    ] + gencode
     root = pathlib.Path(__file__).resolve().parent
     include_dirs = [
         str(root / "volta_bf16" / "core"),
@@ -119,7 +127,7 @@ def get_extensions():
             libraries=libraries,
             extra_link_args=extra_link_args,
             extra_compile_args={
-                "cxx": ["-O3", cxx_std],
+                "cxx": ["-O3", cxx_std, "-fvisibility=hidden"],
                 "nvcc": nvcc_flags,
             },
         )

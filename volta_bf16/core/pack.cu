@@ -10,6 +10,7 @@
 
 namespace volta_bf16 {
 namespace core {
+inline namespace v0_4 {
 namespace {
 
 static_assert(sizeof(unsigned long long) == sizeof(uint64_t), "uint64_t atomicAdd size mismatch");
@@ -997,5 +998,6 @@ cudaError_t unpack_fp16_embedding_rows_i64(
       w_stride0, out_stride0, per_row_exp, padding_idx, stream);
 }
 
+}  // namespace v0_4
 }  // namespace core
 }  // namespace volta_bf16

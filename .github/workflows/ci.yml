@@ -187,6 +187,9 @@ jobs:
             --binary "$SO" \
             --min-kernels 20 \
             $REQ_ARCH
+          CORE_SYMS=$(nm -D --defined-only -C "$SO" | grep -c 'volta_bf16::core::' || true)
+          echo "Exported volta_bf16::core:: dynamic symbols: $CORE_SYMS"
+          test "$CORE_SYMS" -eq 0
           python -c "import torch, volta_bf16._C as m; print('Loaded _C:', sorted(d for d in dir(m) if not d.startswith('_'))); print('Custom ops:', sorted(dir(torch.ops.volta_bf16)))"
       - name: Upload built extension and wheel artifact (7-day retention)
         uses: actions/upload-artifact@v4

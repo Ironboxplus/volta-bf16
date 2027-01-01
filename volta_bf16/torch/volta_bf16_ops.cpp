@@ -15,6 +15,7 @@
 #include "sm75_gemm.h"
 
 #include <ATen/ATen.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/ops/addmm_cuda_dispatch.h>
 #include <ATen/ops/baddbmm_cuda_dispatch.h>
@@ -31,7 +32,12 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <mutex>
+
+static_assert(VOLTA_BF16_CORE_ABI == 4, "volta_bf16_ops.cpp requires VOLTA_BF16_CORE_ABI == 4");
+static_assert(volta_bf16::core::kCoreAbiVersion == VOLTA_BF16_CORE_ABI,
+              "volta_bf16::core::kCoreAbiVersion mismatch");
 #include <optional>
 #include <tuple>
 #include <unordered_map>
@@ -454,6 +460,29 @@ void sdpa_check_sticky_cuda(
     const at::Tensor& ek,
     at::Tensor& sticky_flag,
     int64_t limit) {
+  TORCH_CHECK(amax_q.is_cuda() && amax_q.scalar_type() == at::kFloat,
+              "sdpa_check_sticky expects CUDA float32 amax_q");
+  TORCH_CHECK(amax_k.is_cuda() && amax_k.device() == amax_q.device() &&
+                  amax_k.scalar_type() == at::kFloat,
+              "sdpa_check_sticky expects CUDA float32 amax_k on the same device as amax_q");
+  TORCH_CHECK(eq.is_cuda() && eq.device() == amax_q.device() &&
+                  at::isIntegralType(eq.scalar_type(), /*includeBool=*/false),
+              "sdpa_check_sticky expects integral CUDA eq on the same device as amax_q");
+  TORCH_CHECK(ek.is_cuda() && ek.device() == amax_q.device() &&
+                  at::isIntegralType(ek.scalar_type(), /*includeBool=*/false),
+              "sdpa_check_sticky expects integral CUDA ek on the same device as amax_q");
+  TORCH_CHECK(amax_k.sizes() == amax_q.sizes() &&
+                  eq.sizes() == amax_q.sizes() &&
+                  ek.sizes() == amax_q.sizes(),
+              "sdpa_check_sticky: amax_q, amax_k, eq, and ek must have identical shapes, got ",
+              amax_q.sizes(), ", ", amax_k.sizes(), ", ", eq.sizes(), ", ", ek.sizes());
+  TORCH_CHECK(sticky_flag.is_cuda() && sticky_flag.device() == amax_q.device() &&
+                  sticky_flag.scalar_type() == at::kInt &&
+                  sticky_flag.numel() == 1 && sticky_flag.is_contiguous(),
+              "sdpa_check_sticky expects contiguous 1-element CUDA int32 sticky_flag on the same device as amax_q");
+  TORCH_CHECK(limit >= static_cast<int64_t>(std::numeric_limits<int32_t>::min()) &&
+                  limit <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "sdpa_check_sticky: limit out of int32 range, got ", limit);
   c10::cuda::CUDAGuard device_guard(amax_q.device());
   auto aq = amax_q.contiguous();
   auto ak = amax_k.contiguous();
@@ -466,6 +495,9 @@ void sdpa_check_sticky_cuda(
           q_e.data_ptr<int32_t>(), k_e.data_ptr<int32_t>(),
           sticky_flag.data_ptr<int32_t>(), aq.numel(), static_cast<int32_t>(limit), stream),
       "sdpa_check_sticky");
+  if (auto* impl = sticky_flag.unsafeGetTensorImpl()) {
+    impl->bump_version();
+  }
 }
 
 // ============================================================================
@@ -2103,7 +2135,19 @@ at::Tensor op_head_scale_cast_meta(const at::Tensor& x, const at::Tensor&, at::S
 }
 
 void op_sdpa_check_sticky_meta(
-    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor, int64_t) {}
+    const at::Tensor& amax_q,
+    const at::Tensor& amax_k,
+    const at::Tensor& eq,
+    const at::Tensor& ek,
+    at::Tensor sticky_flag,
+    int64_t) {
+  TORCH_CHECK(amax_k.sizes() == amax_q.sizes() &&
+                  eq.sizes() == amax_q.sizes() &&
+                  ek.sizes() == amax_q.sizes(),
+              "sdpa_check_sticky: amax_q, amax_k, eq, and ek must have identical shapes");
+  TORCH_CHECK(sticky_flag.numel() == 1,
+              "sdpa_check_sticky: sticky_flag must have exactly 1 element");
+}
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> op_pack_tensor_audit_meta(const at::Tensor& x, int64_t) {
   return {at::empty(x.sizes(), x.options().dtype(at::kHalf)),
@@ -2418,17 +2462,46 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       int64_t eb_scalar) {
     TORCH_CHECK(c_fp32.is_cuda() && c_fp32.scalar_type() == at::kFloat && c_fp32.dim() == 2,
                 "epilogue_ldexp_f32_out expects 2D CUDA float32 c_fp32");
+    TORCH_CHECK(c_fp32.is_contiguous(),
+                "epilogue_ldexp_f32_out requires contiguous c_fp32");
     TORCH_CHECK(out.is_cuda() && out.device() == c_fp32.device() &&
                     out.scalar_type() == at::kFloat && out.dim() == 2 &&
                     out.sizes() == c_fp32.sizes(),
                 "epilogue_ldexp_f32_out expects 2D CUDA float32 out matching c_fp32 shape");
     TORCH_CHECK(!out.requires_grad(), "epilogue_ldexp_f32_out does not allow requires_grad=True out");
-    const bool is_inplace = (c_fp32.data_ptr() == out.data_ptr());
-    TORCH_CHECK(is_inplace || c_fp32.is_contiguous(),
-                "epilogue_ldexp_f32_out requires contiguous c_fp32 when out-of-place");
-    c10::cuda::CUDAGuard device_guard(c_fp32.device());
     const int64_t M = c_fp32.size(0);
     const int64_t Nc = c_fp32.size(1);
+    TORCH_CHECK(out.stride(0) >= 0 && out.stride(1) >= 0,
+                "epilogue_ldexp_f32_out expects non-negative strides for out");
+    if (M > 0 && Nc > 0) {
+      const int64_t os0 = out.stride(0);
+      const int64_t os1 = out.stride(1);
+      const bool out_internal_overlap =
+          (at::has_internal_overlap(out) == at::MemOverlap::Yes) ||
+          (M > 1 && os0 == 0) || (Nc > 1 && os1 == 0) ||
+          (M > 1 && Nc > 1 && os0 < Nc * os1 && os1 < M * os0);
+      TORCH_CHECK(!out_internal_overlap,
+                  "epilogue_ldexp_f32_out does not allow internal memory overlap in out");
+      const bool same_ptr = (c_fp32.data_ptr() == out.data_ptr());
+      const uintptr_t c_lo = reinterpret_cast<uintptr_t>(c_fp32.data_ptr<float>());
+      const uintptr_t c_hi = c_lo + static_cast<size_t>(M) * static_cast<size_t>(Nc) * sizeof(float);
+      const uintptr_t o_lo = reinterpret_cast<uintptr_t>(out.data_ptr<float>());
+      const size_t o_span =
+          static_cast<size_t>(M - 1) * static_cast<size_t>(os0) +
+          static_cast<size_t>(Nc - 1) * static_cast<size_t>(os1) + 1u;
+      const uintptr_t o_hi = o_lo + o_span * sizeof(float);
+      const bool bytes_overlap = (c_lo < o_hi && o_lo < c_hi);
+      const auto ov_status = at::get_overlap_status(c_fp32, out);
+      const bool aten_overlap =
+          (ov_status == at::MemOverlapStatus::Full || ov_status == at::MemOverlapStatus::Partial);
+      if (same_ptr || bytes_overlap || aten_overlap) {
+        TORCH_CHECK(same_ptr && c_fp32.is_contiguous() && out.is_contiguous() &&
+                        c_fp32.strides() == out.strides(),
+                    "epilogue_ldexp_f32_out: overlapping c_fp32 and out must be identical "
+                    "contiguous tensors with matching data_ptr, sizes, and strides");
+      }
+    }
+    c10::cuda::CUDAGuard device_guard(c_fp32.device());
     TORCH_CHECK(ea.is_cuda() && ea.device() == c_fp32.device() && ea.scalar_type() == at::kShort &&
                     ea.dim() == 1 && ea.size(0) == M,
                 "epilogue_ldexp_f32_out: ea must be 1D int16 CUDA tensor with length M");
@@ -2460,6 +2533,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       if (bias_c.scalar_type() == at::kBFloat16) {
         bias_bf16_ptr = reinterpret_cast<const __nv_bfloat16*>(bias_c.data_ptr());
       } else {
+        if (M > 0 && Nc > 0 &&
+            at::get_overlap_status(bias_c, out) != at::MemOverlapStatus::No) {
+          bias_c = bias_c.clone();
+        }
         bias_f32_ptr = bias_c.data_ptr<float>();
       }
     }

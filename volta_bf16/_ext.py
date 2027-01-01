@@ -179,13 +179,19 @@ def ext():
         tag = _source_hash(sources + headers)
         cuda_major = detect_nvcc_major()
         cxx_std = _detect_cxx_std()
-        nvcc_flags = ["-O3", cxx_std, "--expt-relaxed-constexpr"] + gencode_flags(cuda_major)
+        nvcc_flags = [
+            "-O3",
+            cxx_std,
+            "--expt-relaxed-constexpr",
+            "-Xcompiler",
+            "-fvisibility=hidden",
+        ] + gencode_flags(cuda_major)
 
         _ext_mod = load(
             name=f"volta_bf16_c_{tag}",
             sources=[str(p) for p in sources],
             extra_include_paths=[str(_CORE), str(_TORCH)] + _nvidia_pip_dirs("include"),
-            extra_cflags=["-O3", cxx_std],
+            extra_cflags=["-O3", cxx_std, "-fvisibility=hidden"],
             extra_cuda_cflags=nvcc_flags,
             extra_ldflags=_extra_ldflags(),
             verbose=False,

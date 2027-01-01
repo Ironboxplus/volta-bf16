@@ -11,6 +11,7 @@
 
 namespace volta_bf16 {
 namespace core {
+inline namespace v0_4 {
 namespace {
 
 // ============================================================================
@@ -388,7 +389,9 @@ __global__ void __launch_bounds__(128) sdpa_check_sticky_kernel(
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < n;
        i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    if (amax_q[i] > 0.f && amax_k[i] > 0.f && (eq[i] + ek[i] > limit)) {
+    if (amax_q[i] > 0.f && amax_k[i] > 0.f &&
+        (static_cast<int64_t>(eq[i]) + static_cast<int64_t>(ek[i]) >
+         static_cast<int64_t>(limit))) {
       bad = 1;
     }
   }
@@ -827,5 +830,6 @@ cudaError_t test_format_bf16_helpers(
   return cudaGetLastError();
 }
 
+}  // namespace v0_4
 }  // namespace core
 }  // namespace volta_bf16

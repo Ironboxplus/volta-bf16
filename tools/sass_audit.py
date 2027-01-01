@@ -1,11 +1,13 @@
-"""PTXAS & cuobjdump SASS register-spill and static-SMEM auditor for sm_70 / sm_75 binaries.
+"""PTXAS & cuobjdump SASS register-spill, FTZ, and static-SMEM auditor for sm_70 / sm_75 binaries.
 
 Adapted from JohnnyHBomb/carbons-kernels@f4f3276 (`carbons_kernels/common/sass_audit.py`, MIT License).
 Copyright (c) 2026 John Ho & Carbon's Kernels Contributors.
 
 Enforces two independent gates:
   1. `ptxas -v` build log: every entry kernel has 0 spill stores, 0 spill loads, and static SMEM <= 48 KiB.
-  2. `cuobjdump -sass` binary audit: zero `STL` / `LDL` register-spill opcodes across required ELF arches.
+  2. `cuobjdump -sass` binary audit: zero `STL` / `LDL` register-spill opcodes and zero disallowed FP32
+     `.FTZ` arithmetic opcodes (`FMUL.FTZ` / `FADD.FTZ` / `FFMA.FTZ` / `FMNMX.FTZ`, catching accidental
+     `--use_fast_math` / `--ftz=true` builds) across required ELF arches.
 """
 
 from __future__ import annotations
@@ -84,10 +86,12 @@ class SassAuditResult:
     functions_seen: int = 0
     stl_count: int = 0
     ldl_count: int = 0
+    ftz_count: int = 0
     hmma_count: int = 0
     ldg_128_count: int = 0
     sts_128_count: int = 0
     spill_sites: list[str] = field(default_factory=list)
+    ftz_sites: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -104,10 +108,15 @@ class SassAuditResult:
             f"STS.128_count: {self.sts_128_count}",
             f"STL_spill_stores: {self.stl_count}",
             f"LDL_spill_loads: {self.ldl_count}",
+            f"FTZ_fp32_violations: {self.ftz_count}",
         ]
         if self.spill_sites:
             lines.append("spill_sites:")
             for site in self.spill_sites[:20]:
+                lines.append(f"  - {site}")
+        if self.ftz_sites:
+            lines.append("ftz_sites:")
+            for site in self.ftz_sites[:20]:
                 lines.append(f"  - {site}")
         if self.errors:
             lines.append("sass_errors:")
@@ -245,9 +254,47 @@ def audit_sass_text(
     cur_arch = "unknown"
     cur_func = "<unknown>"
 
+    # Per-function FP32 .FTZ tracking. In strict IEEE-754 mode (--ftz=false), ptxas never emits
+    # FFMA.FTZ or FMNMX.FTZ, and only emits internal FMUL.FTZ / FADD.FTZ inside IEEE sqrt.rn.f32
+    # (paired with MUFU.RSQ) and div.rn.f32 (paired with MUFU.RCP) software expansions while leaving
+    # user FMUL/FADD instructions non-FTZ. Under --use_fast_math or --ftz=true, 100% of user FMUL,
+    # FADD, FFMA, and FMNMX instructions receive .FTZ.
+    fmul_total = 0
+    fadd_total = 0
+    fmul_ftz_sites: list[str] = []
+    fadd_ftz_sites: list[str] = []
+    ffma_ftz_sites: list[str] = []
+    fmnmx_ftz_sites: list[str] = []
+    has_mufu_rcp = False
+    has_mufu_rsq = False
+
+    def _flush_func_ftz() -> None:
+        nonlocal fmul_total, fadd_total, has_mufu_rcp, has_mufu_rsq
+        if ffma_ftz_sites:
+            result.ftz_count += len(ffma_ftz_sites)
+            result.ftz_sites.extend(ffma_ftz_sites)
+        if fmnmx_ftz_sites:
+            result.ftz_count += len(fmnmx_ftz_sites)
+            result.ftz_sites.extend(fmnmx_ftz_sites)
+        if fmul_ftz_sites and ((not has_mufu_rsq) or (len(fmul_ftz_sites) == fmul_total)):
+            result.ftz_count += len(fmul_ftz_sites)
+            result.ftz_sites.extend(fmul_ftz_sites)
+        if fadd_ftz_sites and ((not (has_mufu_rcp or has_mufu_rsq)) or (len(fadd_ftz_sites) == fadd_total)):
+            result.ftz_count += len(fadd_ftz_sites)
+            result.ftz_sites.extend(fadd_ftz_sites)
+        fmul_total = 0
+        fadd_total = 0
+        fmul_ftz_sites.clear()
+        fadd_ftz_sites.clear()
+        ffma_ftz_sites.clear()
+        fmnmx_ftz_sites.clear()
+        has_mufu_rcp = False
+        has_mufu_rsq = False
+
     for line in sass_text.splitlines():
         m_arch = _SASS_ARCH_RE.search(line)
         if m_arch:
+            _flush_func_ftz()
             cur_arch = m_arch.group(1)
             if cur_arch not in archs_set:
                 archs_set.add(cur_arch)
@@ -256,6 +303,7 @@ def audit_sass_text(
 
         m_func = _SASS_FUNC_RE.match(line)
         if m_func:
+            _flush_func_ftz()
             cur_func = m_func.group(1)
             result.functions_seen += 1
             continue
@@ -265,7 +313,9 @@ def audit_sass_text(
             continue
 
         opcode = m_inst.group(1)
-        base_op = opcode.split(".", 1)[0]
+        parts = opcode.split(".")
+        base_op = parts[0]
+        has_ftz = "FTZ" in parts[1:]
         if base_op == "STL":
             result.stl_count += 1
             result.spill_sites.append(f"{cur_arch}:{cur_func}: {line.strip()}")
@@ -278,6 +328,26 @@ def audit_sass_text(
             result.ldg_128_count += 1
         elif opcode.startswith("STS.128"):
             result.sts_128_count += 1
+        elif base_op == "FMUL":
+            fmul_total += 1
+            if has_ftz:
+                fmul_ftz_sites.append(f"{cur_arch}:{cur_func}: {line.strip()}")
+        elif base_op == "FADD":
+            fadd_total += 1
+            if has_ftz:
+                fadd_ftz_sites.append(f"{cur_arch}:{cur_func}: {line.strip()}")
+        elif base_op == "FFMA":
+            if has_ftz:
+                ffma_ftz_sites.append(f"{cur_arch}:{cur_func}: {line.strip()}")
+        elif base_op == "FMNMX":
+            if has_ftz:
+                fmnmx_ftz_sites.append(f"{cur_arch}:{cur_func}: {line.strip()}")
+        elif opcode == "MUFU.RCP":
+            has_mufu_rcp = True
+        elif opcode == "MUFU.RSQ":
+            has_mufu_rsq = True
+
+    _flush_func_ftz()
 
     result.archs_seen = archs_ordered
     if result.functions_seen == 0:
@@ -292,6 +362,11 @@ def audit_sass_text(
         result.errors.append(
             f"SASS register spill instructions detected in {binary_name}: "
             f"STL={result.stl_count}, LDL={result.ldl_count}"
+        )
+    if result.ftz_count > 0:
+        result.errors.append(
+            f"Disallowed FP32 .FTZ arithmetic instructions detected in {binary_name}: "
+            f"FTZ_violations={result.ftz_count} (forbidden --use_fast_math / --ftz=true flushes BF16 subnormals)"
         )
     return result
 

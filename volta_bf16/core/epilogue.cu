@@ -11,6 +11,7 @@
 
 namespace volta_bf16 {
 namespace core {
+inline namespace v0_4 {
 namespace {
 
 __host__ __device__ __forceinline__ bool is_aligned8(const void* ptr) {
@@ -73,10 +74,7 @@ __device__ __forceinline__ uint32_t epilogue_pair_to_bf16x2(
     v0 += beta * b0;
     v1 += beta * b1;
   }
-  const __nv_bfloat162 o2 = __floats2bfloat162_rn(v0, v1);
-  uint32_t bits;
-  std::memcpy(&bits, &o2, sizeof(bits));
-  return bits;
+  return f32x2_to_bf16x2_rn(v0, v1);
 }
 
 __global__ void __launch_bounds__(256) epilogue_ldexp_2d_vec_kernel(
@@ -191,7 +189,7 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_2d_general_kernel(
     if (bias != nullptr && beta != 0.0f) {
       v += beta * __bfloat162float(bias[m * bias_sm + n * bias_sn]);
     }
-    out[m * out_sm + n * out_sn] = __float2bfloat16_rn(v);
+    out[m * out_sm + n * out_sn] = f32_to_bf16_rn(v);
   }
 }
 
@@ -212,8 +210,9 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_3d_kernel(
     int64_t out_sb,
     int64_t out_sm,
     int64_t out_sn,
-    float alpha,
-    float beta) {
+    float m_alpha,
+    float beta,
+    int e_alpha) {
   const int64_t MN = M * Nc;
   const int64_t total = Bc * MN;
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -223,13 +222,15 @@ __global__ void __launch_bounds__(256) epilogue_ldexp_3d_kernel(
     const int64_t rem = idx - b * MN;
     const int64_t m = rem / Nc;
     const int64_t n = rem - m * Nc;
-    const int exp_sum = static_cast<int>(ea[b * ea_sb + m]) + static_cast<int>(eb[b * eb_sb + n]);
-    float v = ldexpf(c_fp32[idx], exp_sum);
-    if (alpha != 1.0f) v *= alpha;
+    float c = c_fp32[idx];
+    if (m_alpha != 1.0f) c *= m_alpha;
+    const int exp_sum =
+        static_cast<int>(ea[b * ea_sb + m]) + static_cast<int>(eb[b * eb_sb + n]) + e_alpha;
+    float v = ldexpf(c, exp_sum);
     if (bias != nullptr && beta != 0.0f) {
       v += beta * __bfloat162float(bias[b * bias_sb + m * bias_sm + n * bias_sn]);
     }
-    out[b * out_sb + m * out_sm + n * out_sn] = __float2bfloat16_rn(v);
+    out[b * out_sb + m * out_sm + n * out_sn] = f32_to_bf16_rn(v);
   }
 }
 
@@ -859,10 +860,22 @@ cudaError_t epilogue_ldexp_2d_f32(
   if (bias_bf16 != nullptr && bias_f32 != nullptr) return cudaErrorInvalidValue;
   if (eb != nullptr && eb_scalar != 0) return cudaErrorInvalidValue;
   if (eb == nullptr && eb_is_scalar) return cudaErrorInvalidValue;
-  if (c_fp32 != nullptr && c_fp32 == out_f32 && (out_sn != 1 || (M > 1 && out_sm != Nc))) {
-    return cudaErrorInvalidValue;
-  }
+  if (out_sm < 0 || out_sn < 0) return cudaErrorInvalidValue;
   if (M == 0 || Nc == 0) return cudaSuccess;
+  if (c_fp32 != nullptr && out_f32 != nullptr) {
+    const uintptr_t c_lo = reinterpret_cast<uintptr_t>(c_fp32);
+    const uintptr_t c_hi = c_lo + static_cast<size_t>(M) * static_cast<size_t>(Nc) * sizeof(float);
+    const uintptr_t o_lo = reinterpret_cast<uintptr_t>(out_f32);
+    const size_t o_span =
+        static_cast<size_t>(M - 1) * static_cast<size_t>(out_sm) +
+        static_cast<size_t>(Nc - 1) * static_cast<size_t>(out_sn) + 1u;
+    const uintptr_t o_hi = o_lo + o_span * sizeof(float);
+    if (c_lo < o_hi && o_lo < c_hi) {
+      if (c_lo != o_lo || out_sn != 1 || (M > 1 && out_sm != Nc)) {
+        return cudaErrorInvalidValue;
+      }
+    }
+  }
   float m_alpha = alpha;
   int e_alpha = 0;
   split_alpha_frexp(alpha, m_alpha, e_alpha);
@@ -945,12 +958,16 @@ cudaError_t epilogue_ldexp_3d(
     float alpha,
     float beta,
     cudaStream_t stream) {
-  if (Bc <= 0 || M <= 0 || Nc <= 0) return cudaSuccess;
+  if (Bc < 0 || M < 0 || Nc < 0) return cudaErrorInvalidValue;
+  if (Bc == 0 || M == 0 || Nc == 0) return cudaSuccess;
+  float m_alpha = alpha;
+  int e_alpha = 0;
+  split_alpha_frexp(alpha, m_alpha, e_alpha);
   const int64_t total = Bc * M * Nc;
   const int blocks = static_cast<int>(std::min<int64_t>((total + 255) / 256, 4096));
   epilogue_ldexp_3d_kernel<<<blocks, 256, 0, stream>>>(
       c_fp32, ea, ea_sb, eb, eb_sb, bias, bias_sb, bias_sm, bias_sn,
-      out, Bc, M, Nc, out_sb, out_sm, out_sn, alpha, beta);
+      out, Bc, M, Nc, out_sb, out_sm, out_sn, m_alpha, beta, e_alpha);
   return cudaGetLastError();
 }
 
@@ -994,5 +1011,6 @@ cublasStatus_t cublas_gemm_16f_to_32f(
       CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 }
 
+}  // namespace v0_4
 }  // namespace core
 }  // namespace volta_bf16

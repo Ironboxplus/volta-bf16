@@ -11,8 +11,14 @@
 
 #include <cstdint>
 
+// Core C++ ABI version guard for downstream standalone consumers (e.g. static_assert).
+#define VOLTA_BF16_CORE_ABI 4
+
 namespace volta_bf16 {
 namespace core {
+inline namespace v0_4 {
+
+constexpr int kCoreAbiVersion = VOLTA_BF16_CORE_ABI;
 
 // ---------------------------------------------------------------------------
 // Inference Activation Row Quantization (act_pack.cu)
@@ -325,5 +331,6 @@ cublasStatus_t cublas_gemm_16f_to_32f(
     int64_t ldc,
     float alpha = 1.0f);
 
+}  // namespace v0_4
 }  // namespace core
 }  // namespace volta_bf16

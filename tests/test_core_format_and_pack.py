@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import pathlib
+import shutil
 import struct
+import subprocess
 import sys
 
 import pytest
@@ -59,12 +62,14 @@ def test_core_headers_have_zero_pytorch_includes():
             assert token not in text, f"Forbidden token {token!r} found in {path}"
 
     format_text = (core_dir / "format.cuh").read_text(encoding="utf-8")
+    assert "defined(__FAST_MATH__)" not in format_text, "Dead __FAST_MATH__ macro must be removed"
     required_helpers = [
         "kBf16ZeroRowExp",
         "bf16_pow2_f32",
         "bf16_ldexp_3step",
         "fast_ldexp_bf16",
         "f32x2_to_bf16x2_rn",
+        "f32_to_bf16_rn",
         "bf16_u4_max_abs",
         "bf16_u4_scan_max_and_nf",
         "bf16_combine_max_nf",
@@ -75,6 +80,13 @@ def test_core_headers_have_zero_pytorch_includes():
     ]
     for sym in required_helpers:
         assert sym in format_text, f"Missing numeric primitive {sym!r} in format.cuh"
+
+    kernels_text = (core_dir / "kernels.cuh").read_text(encoding="utf-8")
+    assert "#define VOLTA_BF16_CORE_ABI 4" in kernels_text
+    for path in expected_files:
+        assert "inline namespace v0_4" in path.read_text(encoding="utf-8"), (
+            f"Missing ABI inline namespace v0_4 in {path}"
+        )
 
 
 def test_sass_audit_ptxas_and_sass_parsers():
@@ -201,6 +213,60 @@ ptxas info    : Used 40 registers, 16 bytes lmem, 65536 bytes smem, 416 bytes cm
     res_zero_funcs = sa.audit_sass_text("arch = sm_70\n", require_archs=["sm_70"])
     assert not res_zero_funcs.ok
     assert res_zero_funcs.functions_seen == 0
+
+    # Disallowed FP32 .FTZ arithmetic opcodes (FMUL.FTZ / FADD.FTZ / FFMA.FTZ / FMNMX.FTZ) must fail
+    ftz_sass = """
+Fatbin elf code:
+================
+arch = sm_70
+\tcode for sm_70
+\t\tFunction : _ZN10volta_bf164core4v0_412fast_math_fnEv
+        /*0000*/                   FMUL.FTZ R4, R2, R3 ;
+        /*0010*/                   FADD.FTZ R5, R4, R2 ;
+        /*0020*/                   FFMA.FTZ R6, R4, R5, R2 ;
+        /*0030*/                   FMNMX.FTZ R7, R6, R2, !PT ;
+        /*0040*/                   EXIT ;
+"""
+    res_ftz = sa.audit_sass_text(ftz_sass, require_archs=["sm_70"])
+    assert not res_ftz.ok
+    assert res_ftz.ftz_count == 4
+    assert any("FTZ" in e for e in res_ftz.errors)
+
+    # Strict IEEE div.rn.f32 / sqrt.rn.f32 internal ptxas FTZ idioms (with MUFU.RCP/RSQ + non-FTZ user ops) pass
+    ieee_div_sqrt_sass = """
+Fatbin elf code:
+================
+arch = sm_70
+\tcode for sm_70
+\t\tFunction : _ZN10volta_bf164core4v0_414ieee_div_sqrtEv
+        /*0000*/                   FMUL R4, R2, R3 ;
+        /*0010*/                   FADD R5, R4, R2 ;
+        /*0020*/                   MUFU.RSQ R6, R5 ;
+        /*0030*/                   FMUL.FTZ R7, R5, R6 ;
+        /*0040*/                   MUFU.RCP R8, R7 ;
+        /*0050*/                   FADD.FTZ R9, -R8, -RZ ;
+        /*0060*/                   FFMA R10, R8, R9, R8 ;
+        /*0070*/                   EXIT ;
+"""
+    res_ieee_div = sa.audit_sass_text(ieee_div_sqrt_sass, require_archs=["sm_70"])
+    assert res_ieee_div.ok, res_ieee_div.errors
+    assert res_ieee_div.ftz_count == 0
+
+    # Even with MUFU.RSQ/RCP, 100% FTZ FMUL/FADD (as under --use_fast_math / --ftz=true) must fail
+    fast_div_sass = """
+Fatbin elf code:
+================
+arch = sm_70
+\tcode for sm_70
+\t\tFunction : _ZN10volta_bf164core4v0_413fast_math_divEv
+        /*0000*/                   MUFU.RCP R6, R3 ;
+        /*0010*/                   FMUL.FTZ R4, R2, R6 ;
+        /*0020*/                   FADD.FTZ R5, R4, R2 ;
+        /*0030*/                   EXIT ;
+"""
+    res_fast_div = sa.audit_sass_text(fast_div_sass, require_archs=["sm_70"])
+    assert not res_fast_div.ok
+    assert res_fast_div.ftz_count == 2
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -2197,3 +2263,267 @@ def test_quantize_rows_inplace_subwarp_all_widths_active_rows_and_strides():
             assert torch.equal(g_buf[dyn_active:].view(torch.uint16), tail_bits), (
                 f"graph K={K} active={dyn_active}: tail clobbered"
             )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_epilogue_ldexp_3d_extreme_alpha_split_frexp():
+    """Verify epilogue_ldexp_3d uses split_alpha_frexp so extreme alpha avoids FP32 overflow/underflow."""
+    volta_bf16.disable()
+    volta_bf16.reset_stats()
+    B, M, K, N = 2, 64, 64, 64
+    z = torch.zeros((B, M, N), device="cuda", dtype=torch.bfloat16)
+    bias = torch.full((B, M, N), 2.5, device="cuda", dtype=torch.bfloat16)
+
+    cases = [
+        # (a_val, b_val, alpha, beta, desc)
+        (1e15, 1e15, 1e-30, 0.0, "1e30 * 1e-30 exact"),
+        (1e20, 1e20, 1e-30, 0.0, "1e40 * 1e-30 avoids FP32 overflow"),
+        (1e20, 1e20, -1e-30, 1.0, "negative extreme small alpha + bias"),
+        (1e-15, 1e-15, 1e30, 0.0, "1e-30 * 1e30 exact"),
+        (1e-25, 1e-25, 1e30, 0.0, "1e-50 * 1e30 avoids FP32 underflow"),
+        (1e-25, 1e-25, -1e30, 1.0, "negative extreme large alpha + bias"),
+    ]
+    with volta_bf16.enabled(force=True):
+        for a_val, b_val, alpha, beta, desc in cases:
+            a = torch.full((B, M, K), a_val, device="cuda", dtype=torch.bfloat16)
+            b = torch.full((B, K, N), b_val, device="cuda", dtype=torch.bfloat16)
+            inp = bias if beta != 0.0 else z
+            out = torch.baddbmm(inp, a, b, beta=beta, alpha=alpha)
+            assert torch.isfinite(out).all(), f"{desc}: got non-finite output"
+            # Compute exact expected value in FP64
+            a64 = float(a[0, 0, 0].double().item())
+            b64 = float(b[0, 0, 0].double().item())
+            expected_val = a64 * b64 * K * alpha + (beta * 2.5 if beta != 0.0 else 0.0)
+            expected = torch.full((B, M, N), expected_val, device="cuda", dtype=torch.bfloat16)
+            assert torch.allclose(out.double(), expected.double(), rtol=2e-2, atol=0.0), (
+                f"{desc}: got {out[0, 0, 0].item()}, expected {expected[0, 0, 0].item()}"
+            )
+        assert volta_bf16.stats()["bmm_tc_calls"] >= len(cases)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_epilogue_ldexp_f32_out_rejects_noncontig_inplace_and_partial_overlap():
+    """Verify epilogue_ldexp_f32_out rejects transposed/non-contiguous in-place aliases and partial overlaps."""
+    mod = volta_bf16._ext.ext()
+    ea16 = torch.zeros((16,), device="cuda", dtype=torch.int16)
+
+    # 1. Transposed in-place alias (same data_ptr, c non-contiguous, out contiguous)
+    buf = torch.arange(256, device="cuda", dtype=torch.float32).view(16, 16)
+    with pytest.raises(RuntimeError, match="contiguous"):
+        mod.epilogue_ldexp_f32_out(buf.t(), ea16, None, None, buf, 1.0, 0)
+
+    # 2. Same data_ptr, c contiguous, out transposed non-contiguous
+    with pytest.raises(RuntimeError, match="overlapping|contiguous"):
+        mod.epilogue_ldexp_f32_out(buf, ea16, None, None, buf.t(), 1.0, 0)
+
+    # 3. Same data_ptr, both transposed non-contiguous
+    with pytest.raises(RuntimeError, match="contiguous"):
+        mod.epilogue_ldexp_f32_out(buf.t(), ea16, None, None, buf.t(), 1.0, 0)
+
+    # 4. Partial storage overlap: different data_ptr, both contiguous (row-shifted overlap)
+    big = torch.arange(18 * 16, device="cuda", dtype=torch.float32).view(18, 16)
+    with pytest.raises(RuntimeError, match="overlapping"):
+        mod.epilogue_ldexp_f32_out(big[:16], ea16, None, None, big[1:17], 1.0, 0)
+
+    # 5. Partial storage overlap: flat 1D offset by 2 elements
+    big1d = torch.arange(16 * 16 + 4, device="cuda", dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="overlapping"):
+        mod.epilogue_ldexp_f32_out(big1d[:256].view(16, 16), ea16, None, None, big1d[2:258].view(16, 16), 1.0, 0)
+
+    # 6. Same data_ptr with M=1 but mismatched stride(0)
+    row_base = torch.arange(32, device="cuda", dtype=torch.float32)
+    c_row = row_base[:16].view(1, 16)
+    out_row_bad_stride = torch.as_strided(row_base, (1, 16), (32, 1))
+    ea1 = torch.zeros((1,), device="cuda", dtype=torch.int16)
+    with pytest.raises(RuntimeError, match="strides"):
+        mod.epilogue_ldexp_f32_out(c_row, ea1, None, None, out_row_bad_stride, 1.0, 0)
+
+    # 7. Internal overlap in out (broadcast expand with stride 0)
+    out_bcast = torch.empty((1, 16), device="cuda", dtype=torch.float32).expand(16, 16)
+    with pytest.raises(RuntimeError, match="internal memory overlap"):
+        mod.epilogue_ldexp_f32_out(buf, ea16, None, None, out_bcast, 1.0, 0)
+
+    # 8. Positive control: disjoint slices of same storage succeed accurately
+    ws = torch.randn((32, 16), device="cuda", dtype=torch.float32)
+    c_disjoint = ws[:16]
+    out_disjoint = ws[16:32]
+    ea_nz = torch.randint(-4, 5, (16,), device="cuda", dtype=torch.int16)
+    ref = torch.ops.volta_bf16.epilogue_ldexp_f32(c_disjoint, ea_nz, None, None, 0.5, 0)
+    mod.epilogue_ldexp_f32_out(c_disjoint, ea_nz, None, None, out_disjoint, 0.5, 0)
+    assert torch.equal(out_disjoint, ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_sdpa_check_sticky_input_validation_no_ima():
+    """Verify public volta_bf16::sdpa_check_sticky rejects bad shapes/dtypes/devices via TORCH_CHECK."""
+    volta_bf16._ext.ext()
+    aq = torch.ones((2, 4), device="cuda", dtype=torch.float32)
+    ak = torch.ones((2, 4), device="cuda", dtype=torch.float32)
+    eq = torch.full((2, 4), 20, device="cuda", dtype=torch.int32)
+    ek = torch.full((2, 4), 20, device="cuda", dtype=torch.int32)
+    flag = torch.zeros((1,), device="cuda", dtype=torch.int32)
+
+    # Length / shape mismatches (would previously cause CUDA OOB / IMA)
+    with pytest.raises(RuntimeError, match="identical shapes"):
+        torch.ops.volta_bf16.sdpa_check_sticky(
+            torch.ones((1024,), device="cuda", dtype=torch.float32),
+            torch.ones((1,), device="cuda", dtype=torch.float32),
+            torch.full((1024,), 20, device="cuda", dtype=torch.int32),
+            torch.full((1,), 20, device="cuda", dtype=torch.int32),
+            flag,
+            30,
+        )
+    with pytest.raises(RuntimeError, match="identical shapes"):
+        torch.ops.volta_bf16.sdpa_check_sticky(aq, ak.view(8), eq, ek, flag, 30)
+    with pytest.raises(RuntimeError, match="identical shapes"):
+        torch.ops.volta_bf16.sdpa_check_sticky(aq, ak, eq[:, :2], ek, flag, 30)
+    with pytest.raises(RuntimeError, match="identical shapes"):
+        torch.ops.volta_bf16.sdpa_check_sticky(aq, ak, eq, ek[:, :2], flag, 30)
+
+    # Invalid sticky_flag size / dtype / device
+    with pytest.raises(RuntimeError, match="sticky_flag"):
+        torch.ops.volta_bf16.sdpa_check_sticky(
+            aq, ak, eq, ek, torch.empty((0,), device="cuda", dtype=torch.int32), 30
+        )
+    with pytest.raises(RuntimeError, match="sticky_flag"):
+        torch.ops.volta_bf16.sdpa_check_sticky(
+            aq, ak, eq, ek, torch.zeros((2,), device="cuda", dtype=torch.int32), 30
+        )
+    with pytest.raises(RuntimeError, match="sticky_flag"):
+        torch.ops.volta_bf16.sdpa_check_sticky(
+            aq, ak, eq, ek, torch.zeros((1,), device="cuda", dtype=torch.int64), 30
+        )
+    with pytest.raises(RuntimeError, match="sticky_flag"):
+        torch.ops.volta_bf16.sdpa_check_sticky(
+            aq, ak, eq, ek, torch.zeros((1,), device="cpu", dtype=torch.int32), 30
+        )
+
+    # Invalid input dtypes / CPU tensors / out-of-range limit
+    with pytest.raises(RuntimeError):
+        torch.ops.volta_bf16.sdpa_check_sticky(aq.bfloat16(), ak, eq, ek, flag, 30)
+    with pytest.raises(RuntimeError):
+        torch.ops.volta_bf16.sdpa_check_sticky(aq, ak, eq.float(), ek, flag, 30)
+    with pytest.raises(RuntimeError):
+        torch.ops.volta_bf16.sdpa_check_sticky(aq, ak, eq.bool(), ek, flag, 30)
+    with pytest.raises(RuntimeError):
+        torch.ops.volta_bf16.sdpa_check_sticky(aq.cpu(), ak, eq, ek, flag, 30)
+    with pytest.raises(RuntimeError, match="limit"):
+        torch.ops.volta_bf16.sdpa_check_sticky(aq, ak, eq, ek, flag, 1 << 40)
+
+    # Valid calls work cleanly with zero sticky CUDA errors
+    flag.zero_()
+    torch.ops.volta_bf16.sdpa_check_sticky(aq, ak, eq, ek, flag, 40)
+    assert int(flag.item()) == 0
+    torch.ops.volta_bf16.sdpa_check_sticky(aq, ak, eq, ek, flag, 30)
+    assert int(flag.item()) == 1
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_epilogue_nan_canonical_0x7fc0_and_rtne_parity():
+    """Verify epilogue 2D vec, 2D general scalar, and 3D all emit canonical 0x7FC0 for every NaN."""
+    volta_bf16._ext.ext()
+    nan_u32 = [0x7FC00000, 0xFFC00001, 0x7FC01234, 0x7F800001, 0xFFFFFFFF, 0x7FFFFFFF]
+    non_nan_u32 = [
+        0x00000000,  # +0.0
+        0x80000000,  # -0.0
+        0x3F808000,  # 1.0 + tie to even -> 0x3F80
+        0x3F818000,  # tie to odd+1 -> 0x3F82
+        0x7F7F7FFF,  # max finite BF16
+        0x7F7F8000,  # overflow to +Inf
+        0xFF7F8000,  # overflow to -Inf
+        0x7F800000,  # +Inf
+        0xFF800000,  # -Inf
+        0x00008001,  # subnormal rounding up to 0x0001
+    ]
+    ea1 = torch.zeros((1,), device="cuda", dtype=torch.int16)
+
+    # 1. 2D vectorized (Nc=16) and 2D general scalar (Nc=13) paths
+    for nc in (16, 13):
+        vals = (nan_u32 + non_nan_u32)[:nc]
+        c = torch.tensor(vals, device="cuda", dtype=torch.uint32).view(torch.float32).view(1, nc).contiguous()
+        out = torch.ops.volta_bf16.epilogue_ldexp(c, ea1, None, None, 1.0, 0.0, 0)
+        got_u16 = out.view(torch.uint16)[0].cpu().tolist()
+        for i in range(len(nan_u32)):
+            assert got_u16[i] == 0x7FC0, f"Nc={nc} nan[{i}] (0x{vals[i]:08X}): got 0x{got_u16[i]:04X}, expected 0x7FC0"
+        # Non-NaN entries must match exact CPU RTNE bitwise (including -0.0, ties-to-even, +-Inf)
+        ref_u16 = c[0].cpu().to(torch.bfloat16).view(torch.uint16).tolist()
+        for i in range(len(nan_u32), nc):
+            assert got_u16[i] == ref_u16[i], (
+                f"Nc={nc} non_nan[{i}] (0x{vals[i]:08X}): got 0x{got_u16[i]:04X}, expected 0x{ref_u16[i]:04X}"
+            )
+
+    # 2. 3D epilogue_ldexp_3d path via baddbmm with NaN bias & inf-inf
+    with volta_bf16.enabled(force=True):
+        B, M, K, N = 2, 64, 64, 64
+        a = torch.ones((B, M, K), device="cuda", dtype=torch.bfloat16)
+        b = torch.ones((B, K, N), device="cuda", dtype=torch.bfloat16)
+        nan_bias = torch.full((B, M, N), 0xFFC5, device="cuda", dtype=torch.uint16).view(torch.bfloat16)
+        out3d = torch.baddbmm(nan_bias, a, b, beta=1.0, alpha=1.0)
+        out3d_u16 = out3d.view(torch.uint16)
+        assert torch.equal(out3d_u16, torch.full_like(out3d_u16, 0x7FC0))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or sys.platform != "linux", reason="Linux CUDA ELF required")
+def test_extension_exports_zero_core_symbols():
+    """Verify volta_bf16._C hides all volta_bf16::core::* ELF dynamic symbols (0/20 collisions)."""
+    nm_bin = shutil.which("nm")
+    if nm_bin is None:
+        pytest.skip("nm not available")
+    mod = volta_bf16._ext.ext()
+    so_path = pathlib.Path(mod.__file__)
+    assert so_path.is_file()
+    nm_out = subprocess.check_output([nm_bin, "-D", "--defined-only", "-C", str(so_path)], text=True)
+    core_syms = [line for line in nm_out.splitlines() if "volta_bf16::core::" in line]
+    assert len(core_syms) == 0, f"Expected 0 exported volta_bf16::core:: symbols, found {len(core_syms)}:\n" + "\n".join(core_syms[:20])
+    assert any("PyInit_" in line for line in nm_out.splitlines()), "Python module init symbol must remain exported"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or sys.platform != "linux", reason="Linux CUDA toolchain required")
+def test_sass_audit_rejects_use_fast_math_and_passes_normal_core(tmp_path):
+    """Verify real nvcc --use_fast_math binary fails sass_audit.py while normal extension binary passes."""
+    sa = _load_sass_audit()
+    nvcc = shutil.which("nvcc")
+    if nvcc is None and os.environ.get("CUDA_HOME"):
+        cand = pathlib.Path(os.environ["CUDA_HOME"]) / "bin" / "nvcc"
+        if cand.is_file():
+            nvcc = str(cand)
+    if nvcc is None:
+        pytest.skip("nvcc not available")
+    try:
+        sa.find_cuobjdump()
+    except FileNotFoundError:
+        pytest.skip("cuobjdump not available")
+
+    # 1. Normal built extension binary must pass with 0 spills and 0 disallowed FTZ ops
+    so_path = pathlib.Path(volta_bf16._ext.ext().__file__)
+    res_ok = sa.audit_binary(so_path)
+    assert res_ok.ok, res_ok.format_report()
+    assert res_ok.stl_count == 0 and res_ok.ldl_count == 0 and res_ok.ftz_count == 0
+
+    # 2. Compiling epilogue.cu with --use_fast_math MUST be caught by sass_audit.py
+    fm_obj = tmp_path / "epilogue_fast_math.o"
+    cuda_major = volta_bf16._ext.detect_nvcc_major()
+    arch = "sm_75" if (cuda_major is not None and cuda_major >= 13) else "sm_70"
+    compute = "compute_75" if arch == "sm_75" else "compute_70"
+    subprocess.run(
+        [
+            nvcc,
+            "-c",
+            str(REPO_ROOT / "volta_bf16" / "core" / "epilogue.cu"),
+            f"-I{REPO_ROOT / 'volta_bf16' / 'core'}",
+            "-std=c++20",
+            "-O3",
+            "--expt-relaxed-constexpr",
+            "--use_fast_math",
+            f"-gencode=arch={compute},code={arch}",
+            "-o",
+            str(fm_obj),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    res_fm = sa.audit_binary(fm_obj, require_archs=[arch])
+    assert not res_fm.ok, f"Expected --use_fast_math binary to fail SASS FTZ audit:\n{res_fm.format_report()}"
+    assert res_fm.ftz_count > 0
